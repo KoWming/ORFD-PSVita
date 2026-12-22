@@ -58,6 +58,7 @@ jobs:
             recomp/tools/pack_audio.py \
             recomp/tools/pack_livearea.py \
             recomp/tools/gen_osd_font.py \
+            recomp/tools/gen_osd_icons.py \
             recomp/tests/verify_recomp.py
 
       - name: Validate LiveArea 8-bit PNG assets & template.xml
@@ -120,15 +121,17 @@ jobs:
               std::remove(p);
               orfd::osd::OsdState a{};
               assert(!orfd::osd::load_osd_settings(p, a));
+              assert(a.instant_save);
+              assert(!a.no_encounter);
               a.aspect_mode = 2; a.linear_filter = false; a.walk_speed = 1;
               a.dash_assist = false; a.square_mode = 1;
-              a.bgm_vol = 70; a.sfx_vol = 50; a.show_fps = true; a.gold_step_idx = 3;
+              a.bgm_vol = 70; a.sfx_vol = 50; a.show_fps = true; a.instant_save = false; a.no_encounter = true; a.gold_step_idx = 3;
               assert(orfd::osd::save_osd_settings(p, a));
               orfd::osd::OsdState b{};
               assert(orfd::osd::load_osd_settings(p, b));
               assert(b.aspect_mode == 2 && !b.linear_filter && b.walk_speed == 1);
               assert(!b.dash_assist && b.square_mode == 1 && b.bgm_vol == 70);
-              assert(b.sfx_vol == 50 && b.show_fps && b.gold_step_idx == 3);
+              assert(b.sfx_vol == 50 && b.show_fps && !b.instant_save && b.no_encounter && b.gold_step_idx == 3);
 
               // Verify SDF rounded renderers run cleanly with transparent outer corners
               std::vector<uint32_t> osd(orfd::osd::kOsdW * orfd::osd::kOsdH, 0);
@@ -152,3 +155,83 @@ jobs:
             .work-data/tmp/test_osd.cpp -lm \
             -o .work-data/tmp/test_osd
           .work-data/tmp/test_osd
+
+          # 4. Verify zero missing Chinese/symbol glyphs in OSD font atlas (stdlib-only, no PIL needed)
+          python3 - <<'PY'
+          import ast, pathlib, re, sys
+          tree = ast.parse(pathlib.Path("recomp/tools/gen_osd_font.py").read_text(encoding="utf-8"))
+          chars_str = ""
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for tgt in node.targets:
+                      if isinstance(tgt, ast.Name) and tgt.id == "CHARS_STR":
+                          chars_str = ast.literal_eval(node.value)
+          assert chars_str, "Failed to parse CHARS_STR from gen_osd_font.py"
+          glyph_set = set(chars_str)
+          for src in ("recomp/platform/vita/osd_ui.hpp", "recomp/platform/vita/main_vita.cpp"):
+              txt = pathlib.Path(src).read_text(encoding="utf-8")
+              txt = re.sub(r"//.*", "", txt)
+              txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+              missing = {}
+              for s in re.findall(r'"((?:\\.|[^"\\])*)"', txt):
+                  if any(ord(ch) >= 0x2E80 for ch in s):
+                      for ch in s:
+                          if ch not in glyph_set and ch not in "%dufx\\n":
+                              missing.setdefault(ch, []).append(s)
+              if missing:
+                  print(f"ERROR: Missing OSD font glyphs in {src}: {missing}", file=sys.stderr)
+                  sys.exit(1)
+          print(f"PASS: zero_missing_osd_glyphs ({len(glyph_set)} glyphs verified)")
+          PY
+
+          # 5. Clean-room runtime hardening test (VGA snapshot alignment, EMS bounds, corrupt ORSS rejection)
+          cat <<'CPP' > .work-data/tmp/test_runtime_hardening.cpp
+          #include "orfd_hal.hpp"
+          #include <cassert>
+          #include <cstdio>
+          #include <cstring>
+          #include <memory>
+          int main() {
+              using namespace orfd::recomp;
+              auto m = std::make_unique<Machine>();
+              // Verify EMS page-frame bounds safety when unmapped (0xD000:0000)
+              assert(m->mem_r8(0xD000u, 0u) == 0);
+              m->mem_w8(0xD000u, 0u, 0x5Au);
+              assert(m->mem_r8(0xD000u, 0u) == 0);
+              // Verify VGA Mode 12h snapshot round-trip via aligned copy
+              m->vga.port_out8(0x3C4, 0x02);
+              m->vga.port_out8(0x3C5, 0x0Fu);
+              m->vga.mem_write(0x1234u, 0xA5u);
+              m->vga.port_out8(0x3C8, 3u);
+              m->vga.port_out8(0x3C9, 63u);
+              m->vga.port_out8(0x3C9, 31u);
+              m->vga.port_out8(0x3C9, 15u);
+              auto snap = std::make_unique<VgaDevice::Snapshot>();
+              m->vga.export_snapshot(*snap);
+              m->vga.reset();
+              assert(m->vga.dac_r(3) == 0u);
+              m->vga.import_snapshot(*snap);
+              assert(m->vga.dac_r(3) == 63u && m->vga.dac_g(3) == 31u && m->vga.dac_b(3) == 15u);
+              assert(m->vga.plane(0)[0x1234u] == 0xA5u);
+              // Verify corrupt/truncated .orss state file is cleanly rejected
+              const std::string sdir = ".work-data/tmp/ci_states";
+              m->configure_instant_save(sdir, true, 30);
+              std::FILE* bf = std::fopen((sdir + "/auto_a.orss").c_str(), "wb");
+              assert(bf != nullptr);
+              const char junk[96] = "ORSS_CORRUPTED_TEST_PAYLOAD";
+              std::fwrite(junk, 1, sizeof(junk), bf);
+              std::fclose(bf);
+              assert(!m->has_valid_instant_save());
+              assert(!m->try_restore_latest_instant_save());
+              m->clear_instant_save_states();
+              std::printf("PASS: runtime_vga_ems_orss_hardening\n");
+              return 0;
+          }
+          CPP
+          g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+            -Irecomp/runtime \
+            .work-data/tmp/test_runtime_hardening.cpp \
+            recomp/runtime/orfd_hal.cpp recomp/runtime/orfd_vga.cpp \
+            recomp/runtime/orfd_audio.cpp recomp/runtime/orfd_interp_fallback.cpp \
+            -lpthread -o .work-data/tmp/test_runtime_hardening
+          .work-data/tmp/test_runtime_hardening

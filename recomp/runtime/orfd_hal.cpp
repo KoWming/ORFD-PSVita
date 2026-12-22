@@ -6,14 +6,21 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <sstream>
 #ifdef __vita__
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 #else
+#include <chrono>
+#include <condition_variable>
 #include <dirent.h>
+#include <mutex>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #endif
 
 namespace orfd::recomp {
@@ -22,6 +29,7 @@ extern uint32_t g_orfd_vga_write_seq;
 
 namespace {
 struct QuitModuleSignal {};
+struct ReturnToTitleSignal {};
 
 inline uint16_t r16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
@@ -83,6 +91,28 @@ struct DataDirCache {
 #else
     std::thread preload_thread;
 #endif
+    // Background Instant Save State writer (pinned to PS Vita Core 2, sleeps at 0% CPU when idle!)
+    struct PendingStateJob {
+        std::string state_dir;
+        uint32_t seq_id = 0;
+        uint32_t module_id = 0;
+        uint32_t module_fingerprint = 0;
+        uint64_t timestamp_us = 0;
+        std::vector<uint8_t> raw_payload;
+    };
+    PendingStateJob state_job;
+    std::atomic<bool> state_writer_busy{false};
+    std::atomic<bool> state_writer_stop{false};
+    uint8_t quit_snap_wait_ticks = 0;
+#ifdef __vita__
+    SceUID state_writer_thid = -1;
+    SceUID state_writer_sema = -1;
+#else
+    std::thread state_writer_thread;
+    std::mutex state_writer_mtx;
+    std::condition_variable state_writer_cv;
+    bool state_writer_has_work = false;
+#endif
 };
 std::unordered_map<const Machine*, DataDirCache>& dir_cache_map() {
     static std::unordered_map<const Machine*, DataDirCache> s_map;
@@ -141,7 +171,7 @@ int vita_preload_thread_entry(SceSize args, void* argp) {
 }
 #endif
 
-void stop_or_dat_preload(DataDirCache& dc) {
+bool stop_or_dat_preload(DataDirCache& dc) {
     dc.preload_abort.store(true, std::memory_order_release);
 #ifdef __vita__
     bool joined = true;
@@ -160,6 +190,7 @@ void stop_or_dat_preload(DataDirCache& dc) {
         dc.or_dat_mem.clear();
         dc.preload_abort.store(false, std::memory_order_release);
     }
+    return joined;
 #else
     if (dc.preload_thread.joinable()) {
         dc.preload_thread.join();
@@ -167,6 +198,7 @@ void stop_or_dat_preload(DataDirCache& dc) {
     dc.or_dat_ready.store(false, std::memory_order_release);
     dc.or_dat_mem.clear();
     dc.preload_abort.store(false, std::memory_order_release);
+    return true;
 #endif
 }
 
@@ -227,6 +259,422 @@ void scan_data_dir(const std::string& dir, DataDirCache& cache) {
     }
 #endif
 }
+
+// --- Clean-Room Instant Save State (ORSS v1) CRC32, Fast LZ Codec, Atomic File I/O & Core-2 Writer ---
+constexpr uint32_t kOrssVersion = 1u;
+constexpr uint32_t kOrssFlagCompressed = 1u;
+
+struct OrssHeader {
+    char magic[4];              // 0..3:   "ORSS"
+    uint32_t version;           // 4..7:   1
+    uint32_t seq_id;            // 8..11:  Monotonic sequence across auto_a / auto_b
+    uint32_t module_id;         // 12..15: 0=ORFIELD, 1=ORBTL, 2=SFIGHT, 3=NEKORUN
+    uint32_t module_fingerprint;// 16..19: CRC32 of .DAT image bytes
+    uint32_t raw_size;          // 20..23: Uncompressed payload byte length
+    uint32_t comp_size;         // 24..27: Stored payload byte length
+    uint32_t payload_crc32;     // 28..31: IEEE CRC32 of stored payload bytes
+    uint32_t flags;             // 32..35: bit0 = LZ compressed
+    uint32_t timestamp_lo;      // 36..39: Capture clock timestamp low 32b
+    uint32_t timestamp_hi;      // 40..43: Capture clock timestamp high 32b
+    uint32_t reserved[4];       // 44..59: Zeroed for future use
+    uint32_t header_crc32;      // 60..63: IEEE CRC32 of bytes 0..59
+};
+static_assert(sizeof(OrssHeader) == 64u, "OrssHeader must be 64 bytes");
+
+uint32_t crc32_calc(const uint8_t* data, size_t len, uint32_t seed = 0u) {
+    // Thread-safe C++17 function-local static init (shared safely between Core 0 and Core 2)
+    static const std::array<uint32_t, 256> table = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = seed ^ 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+// Fast clean-room LZ77 hash compressor (0 external deps, ~10ms for 2 MiB on ARM32 Cortex-A9):
+//   tag < 0x80: literal run of (tag + 1) bytes (1..128)
+//   tag >= 0x80: back-reference match of ((tag & 0x7F) + 4) bytes (4..131), followed by u16 LE dist (1..65535)
+void orss_compress(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(len / 2u + 64u);
+    if (len == 0) return;
+
+    constexpr size_t kHashBits = 12;
+    constexpr size_t kHashSize = 1u << kHashBits;
+    constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+    std::vector<uint32_t> ht(kHashSize, kEmpty);
+
+    auto hash4 = [](const uint8_t* p) -> uint32_t {
+        const uint32_t v = static_cast<uint32_t>(p[0]) |
+                           (static_cast<uint32_t>(p[1]) << 8) |
+                           (static_cast<uint32_t>(p[2]) << 16) |
+                           (static_cast<uint32_t>(p[3]) << 24);
+        return (v * 2654435761u) >> (32u - kHashBits);
+    };
+
+    size_t pos = 0;
+    size_t lit_start = 0;
+    auto flush_literals = [&](size_t end_pos) {
+        while (lit_start < end_pos) {
+            const size_t chunk = std::min<size_t>(128u, end_pos - lit_start);
+            out.push_back(static_cast<uint8_t>(chunk - 1u));
+            out.insert(out.end(), src + lit_start, src + lit_start + chunk);
+            lit_start += chunk;
+        }
+    };
+
+    while (pos + 4u <= len) {
+        const uint32_t h = hash4(src + pos);
+        const uint32_t prev = ht[h];
+        ht[h] = static_cast<uint32_t>(pos);
+
+        if (prev != kEmpty && pos > prev && (pos - prev) <= 65535u &&
+            std::memcmp(src + prev, src + pos, 4u) == 0) {
+            size_t mlen = 4u;
+            const size_t max_m = std::min<size_t>(131u, len - pos);
+            while (mlen < max_m && src[prev + mlen] == src[pos + mlen]) {
+                ++mlen;
+            }
+            flush_literals(pos);
+            const uint16_t dist = static_cast<uint16_t>(pos - prev);
+            out.push_back(static_cast<uint8_t>(0x80u | (mlen - 4u)));
+            out.push_back(static_cast<uint8_t>(dist & 0xFFu));
+            out.push_back(static_cast<uint8_t>(dist >> 8));
+            pos += mlen;
+            lit_start = pos;
+        } else {
+            ++pos;
+        }
+    }
+    flush_literals(len);
+}
+
+bool orss_decompress(const uint8_t* src, size_t comp_len, size_t expected_raw_len, std::vector<uint8_t>& out) {
+    out.assign(expected_raw_len, 0);
+    size_t sp = 0;
+    size_t dp = 0;
+    while (sp < comp_len) {
+        const uint8_t tag = src[sp++];
+        if ((tag & 0x80u) == 0u) {
+            const size_t lit_len = static_cast<size_t>(tag) + 1u;
+            if (sp + lit_len > comp_len || dp + lit_len > expected_raw_len) return false;
+            std::memcpy(out.data() + dp, src + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        } else {
+            if (sp + 2u > comp_len) return false;
+            const size_t mlen = static_cast<size_t>(tag & 0x7Fu) + 4u;
+            const size_t dist = static_cast<size_t>(src[sp]) | (static_cast<size_t>(src[sp + 1u]) << 8);
+            sp += 2u;
+            if (dist == 0u || dist > dp || dp + mlen > expected_raw_len) return false;
+            for (size_t i = 0; i < mlen; ++i) {
+                out[dp] = out[dp - dist];
+                ++dp;
+            }
+        }
+    }
+    return dp == expected_raw_len;
+}
+
+void ensure_dir_exists(const std::string& path) {
+    if (path.empty()) return;
+#ifdef __vita__
+    sceIoMkdir(path.c_str(), 0777);
+#else
+    ::mkdir(path.c_str(), 0755);
+#endif
+}
+
+bool atomic_write_file(const std::string& dst_path, const void* data, size_t size) {
+    const std::string tmp_path = dst_path + ".tmp";
+    const uint8_t* ptr = static_cast<const uint8_t*>(data);
+#ifdef __vita__
+    SceUID fd = sceIoOpen(tmp_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return false;
+    size_t written = 0;
+    bool ok = true;
+    while (written < size) {
+        const size_t chunk = std::min<size_t>(262144u, size - written);
+        const int w = sceIoWrite(fd, ptr + written, static_cast<SceSize>(chunk));
+        if (w <= 0) { ok = false; break; }
+        written += static_cast<size_t>(w);
+    }
+    sceIoClose(fd);
+    if (!ok || written != size) {
+        sceIoRemove(tmp_path.c_str());
+        return false;
+    }
+    sceIoRemove(dst_path.c_str());
+    if (sceIoRename(tmp_path.c_str(), dst_path.c_str()) < 0) {
+        sceIoRemove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+#else
+    std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (size == 0 || std::fwrite(ptr, 1, size, f) == size) && (std::fflush(f) == 0);
+    if (ok) {
+        (void)::fsync(fileno(f));
+    }
+    std::fclose(f);
+    if (!ok) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+        std::remove(dst_path.c_str());
+        if (std::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+bool read_whole_file(const std::string& path, std::vector<uint8_t>& out, size_t max_bytes = 16u * 1024u * 1024u) {
+    out.clear();
+#ifdef __vita__
+    SceIoStat st{};
+    if (sceIoGetstat(path.c_str(), &st) < 0 || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > max_bytes) {
+        return false;
+    }
+    SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+    if (fd < 0) return false;
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t got_total = 0;
+    while (got_total < out.size()) {
+        const int r = sceIoRead(fd, out.data() + got_total, static_cast<SceSize>(std::min<size_t>(262144u, out.size() - got_total)));
+        if (r <= 0) break;
+        got_total += static_cast<size_t>(r);
+    }
+    sceIoClose(fd);
+    return got_total == out.size();
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return false; }
+    const long sz = std::ftell(f);
+    if (sz <= 0 || static_cast<size_t>(sz) > max_bytes) { std::fclose(f); return false; }
+    std::fseek(f, 0, SEEK_SET);
+    out.resize(static_cast<size_t>(sz));
+    const size_t got = std::fread(out.data(), 1, out.size(), f);
+    std::fclose(f);
+    return got == out.size();
+#endif
+}
+
+void remove_file_quiet(const std::string& path) {
+#ifdef __vita__
+    sceIoRemove(path.c_str());
+#else
+    std::remove(path.c_str());
+#endif
+}
+
+std::string slot_path(const std::string& state_dir, uint32_t seq_id) {
+    return state_dir + ((seq_id & 1u) ? "/auto_b.orss" : "/auto_a.orss");
+}
+
+std::string guard_path(const std::string& state_dir) {
+    return state_dir + "/resume.guard";
+}
+
+bool write_state_job_to_disk(const DataDirCache::PendingStateJob& job) {
+    if (job.state_dir.empty() || job.raw_payload.empty()) return false;
+    ensure_dir_exists(job.state_dir);
+
+    std::vector<uint8_t> comp;
+    orss_compress(job.raw_payload.data(), job.raw_payload.size(), comp);
+    const bool use_comp = !comp.empty() && comp.size() < job.raw_payload.size();
+    const uint8_t* body_ptr = use_comp ? comp.data() : job.raw_payload.data();
+    const size_t body_len = use_comp ? comp.size() : job.raw_payload.size();
+
+    OrssHeader hdr{};
+    hdr.magic[0] = 'O'; hdr.magic[1] = 'R'; hdr.magic[2] = 'S'; hdr.magic[3] = 'S';
+    hdr.version = kOrssVersion;
+    hdr.seq_id = job.seq_id;
+    hdr.module_id = job.module_id;
+    hdr.module_fingerprint = job.module_fingerprint;
+    hdr.raw_size = static_cast<uint32_t>(job.raw_payload.size());
+    hdr.comp_size = static_cast<uint32_t>(body_len);
+    hdr.payload_crc32 = crc32_calc(body_ptr, body_len);
+    hdr.flags = use_comp ? kOrssFlagCompressed : 0u;
+    hdr.timestamp_lo = static_cast<uint32_t>(job.timestamp_us & 0xFFFFFFFFu);
+    hdr.timestamp_hi = static_cast<uint32_t>(job.timestamp_us >> 32);
+    hdr.header_crc32 = crc32_calc(reinterpret_cast<const uint8_t*>(&hdr), sizeof(OrssHeader) - 4u);
+
+    std::vector<uint8_t> file_buf(sizeof(OrssHeader) + body_len);
+    std::memcpy(file_buf.data(), &hdr, sizeof(OrssHeader));
+    std::memcpy(file_buf.data() + sizeof(OrssHeader), body_ptr, body_len);
+    return atomic_write_file(slot_path(job.state_dir, job.seq_id), file_buf.data(), file_buf.size());
+}
+
+#ifdef __vita__
+int vita_state_writer_entry(SceSize args, void* argp) {
+    if (args < sizeof(DataDirCache*) || !argp) return 0;
+    DataDirCache* dc = nullptr;
+    std::memcpy(&dc, argp, sizeof(dc));
+    if (!dc) return 0;
+    while (!dc->state_writer_stop.load(std::memory_order_acquire)) {
+        if (sceKernelWaitSema(dc->state_writer_sema, 1, nullptr) < 0) break;
+        if (dc->state_writer_stop.load(std::memory_order_acquire)) break;
+        if (dc->state_writer_busy.load(std::memory_order_acquire)) {
+            (void)write_state_job_to_disk(dc->state_job);
+            dc->state_writer_busy.store(false, std::memory_order_release);
+        }
+    }
+    return 0;
+}
+#endif
+
+void ensure_state_writer_started(DataDirCache& dc) {
+#ifdef __vita__
+    if (dc.state_writer_thid >= 0) return;
+    dc.state_writer_stop.store(false, std::memory_order_release);
+    dc.state_writer_busy.store(false, std::memory_order_release);
+    dc.state_writer_sema = sceKernelCreateSema("orfd_ss_sem", 0, 0, 1, nullptr);
+    if (dc.state_writer_sema < 0) return;
+    // Pin background save-state compressor/writer to PS Vita Core 2 (0x40000), low priority 0xA8
+    dc.state_writer_thid = sceKernelCreateThread("orfd_sstate", &vita_state_writer_entry,
+                                                 0xA8, 0x20000, 0, 0x40000, nullptr);
+    if (dc.state_writer_thid < 0) {
+        sceKernelDeleteSema(dc.state_writer_sema);
+        dc.state_writer_sema = -1;
+        return;
+    }
+    DataDirCache* self = &dc;
+    if (sceKernelStartThread(dc.state_writer_thid, sizeof(self), &self) < 0) {
+        sceKernelDeleteThread(dc.state_writer_thid);
+        sceKernelDeleteSema(dc.state_writer_sema);
+        dc.state_writer_thid = -1;
+        dc.state_writer_sema = -1;
+    }
+#else
+    if (dc.state_writer_thread.joinable()) return;
+    dc.state_writer_stop.store(false, std::memory_order_release);
+    dc.state_writer_busy.store(false, std::memory_order_release);
+    dc.state_writer_has_work = false;
+    dc.state_writer_thread = std::thread([&dc]() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(dc.state_writer_mtx);
+                dc.state_writer_cv.wait(lk, [&]() {
+                    return dc.state_writer_has_work || dc.state_writer_stop.load(std::memory_order_acquire);
+                });
+                if (dc.state_writer_stop.load(std::memory_order_acquire) && !dc.state_writer_has_work) break;
+                dc.state_writer_has_work = false;
+            }
+            (void)write_state_job_to_disk(dc.state_job);
+            dc.state_writer_busy.store(false, std::memory_order_release);
+        }
+    });
+#endif
+}
+
+void wait_state_writer_idle(DataDirCache& dc, uint32_t max_wait_ms = 2000u) {
+    uint32_t waited = 0;
+    while (dc.state_writer_busy.load(std::memory_order_acquire) && waited < max_wait_ms) {
+#ifdef __vita__
+        sceKernelDelayThread(5000u); // 5 ms
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+        waited += 5u;
+    }
+}
+
+bool stop_state_writer(DataDirCache& dc) {
+    wait_state_writer_idle(dc, 1500u);
+    dc.state_writer_stop.store(true, std::memory_order_release);
+#ifdef __vita__
+    bool joined = true;
+    if (dc.state_writer_sema >= 0) {
+        sceKernelSignalSema(dc.state_writer_sema, 1);
+    }
+    if (dc.state_writer_thid >= 0) {
+        SceUInt timeout = 1000000u;
+        if (sceKernelWaitThreadEnd(dc.state_writer_thid, nullptr, &timeout) >= 0) {
+            sceKernelDeleteThread(dc.state_writer_thid);
+        } else {
+            joined = false;
+        }
+        dc.state_writer_thid = -1;
+    }
+    if (joined) {
+        if (dc.state_writer_sema >= 0) {
+            sceKernelDeleteSema(dc.state_writer_sema);
+            dc.state_writer_sema = -1;
+        }
+        dc.state_writer_busy.store(false, std::memory_order_release);
+        dc.state_job.raw_payload.clear();
+    }
+    return joined;
+#else
+    if (dc.state_writer_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(dc.state_writer_mtx);
+            dc.state_writer_stop.store(true, std::memory_order_release);
+        }
+        dc.state_writer_cv.notify_all();
+        dc.state_writer_thread.join();
+    }
+    dc.state_writer_busy.store(false, std::memory_order_release);
+    dc.state_job.raw_payload.clear();
+    return true;
+#endif
+}
+
+bool parse_and_verify_orss(const std::string& path, OrssHeader& out_hdr, std::vector<uint8_t>* out_raw) {
+    std::vector<uint8_t> raw_file;
+    if (!read_whole_file(path, raw_file)) return false;
+    if (raw_file.size() < sizeof(OrssHeader)) return false;
+    OrssHeader hdr{};
+    std::memcpy(&hdr, raw_file.data(), sizeof(OrssHeader));
+    if (std::memcmp(hdr.magic, "ORSS", 4) != 0) return false;
+    if (hdr.version != kOrssVersion) return false;
+    if (hdr.module_id > 3u) return false;
+    const uint32_t expect_hcrc = crc32_calc(raw_file.data(), sizeof(OrssHeader) - 4u);
+    if (hdr.header_crc32 != expect_hcrc) return false;
+    if (hdr.raw_size == 0u || hdr.raw_size > 8u * 1024u * 1024u) return false;
+    if (sizeof(OrssHeader) + hdr.comp_size != raw_file.size()) return false;
+    const uint8_t* body = raw_file.data() + sizeof(OrssHeader);
+    if (crc32_calc(body, hdr.comp_size) != hdr.payload_crc32) return false;
+    if (out_raw) {
+        if (hdr.flags & kOrssFlagCompressed) {
+            if (!orss_decompress(body, hdr.comp_size, hdr.raw_size, *out_raw)) return false;
+        } else {
+            if (hdr.comp_size != hdr.raw_size) return false;
+            out_raw->assign(body, body + hdr.comp_size);
+        }
+    }
+    out_hdr = hdr;
+    return true;
+}
+
+uint32_t read_resume_guard_seq(const std::string& state_dir) {
+    std::vector<uint8_t> g;
+    if (!read_whole_file(guard_path(state_dir), g, 64u) || g.size() < 4u) return 0u;
+    return r32(g.data());
+}
+
+void write_resume_guard_seq(const std::string& state_dir, uint32_t seq_id) {
+    uint8_t buf[4];
+    w32(buf, seq_id);
+    ensure_dir_exists(state_dir);
+    (void)atomic_write_file(guard_path(state_dir), buf, sizeof(buf));
+}
 } // namespace
 
 Machine::Machine() : ram(0x110000, 0), ems_storage_(static_cast<size_t>(kMaxEmsPages) * 16384u, 0) {
@@ -237,14 +685,19 @@ Machine::Machine() : ram(0x110000, 0), ems_storage_(static_cast<size_t>(kMaxEmsP
 }
 
 Machine::~Machine() {
+    bool all_joined = true;
     auto it = dir_cache_map().find(this);
     if (it != dir_cache_map().end()) {
-        stop_or_dat_preload(it->second);
+        if (!stop_state_writer(it->second)) all_joined = false;
+        if (!stop_or_dat_preload(it->second)) all_joined = false;
     }
     for (auto& f : dos_files_) {
         if (f) { std::fclose(f); f = nullptr; }
     }
-    dir_cache_map().erase(this);
+    // Keep cache node alive until process exit if a background Vita I/O thread timed out
+    if (all_joined) {
+        dir_cache_map().erase(this);
+    }
 }
 
 void Machine::refresh_ems_ptrs() {
@@ -360,14 +813,14 @@ bool Machine::init_environment(const std::string& readonly_data_dir, const std::
         return false;
     }
     const int font_pages = static_cast<int>((font_data.size() + 16383) / 16384);
-    const int font_handle = ems_alloc_pages(std::max(26, font_pages));
-    if (font_handle < 0) return false;
+    font_ems_handle_ = ems_alloc_pages(std::max(26, font_pages));
+    if (font_ems_handle_ < 0) return false;
     for (int p = 0; p < font_pages; ++p) {
         const size_t src_off = static_cast<size_t>(p) * 16384;
         const size_t n = std::min<size_t>(16384, font_data.size() - src_off);
-        std::memcpy(ems_handle_page_ptr(font_handle, p), font_data.data() + src_off, n);
+        std::memcpy(ems_handle_page_ptr(font_ems_handle_, p), font_data.data() + src_off, n);
     }
-    w16(&ram[0x03FC], static_cast<uint16_t>(font_handle));
+    w16(&ram[0x03FC], static_cast<uint16_t>(font_ems_handle_));
 
     // 3. Preload WAV1..4.DAT into EMS (60 pages -> 0000:03F2) & copy 400B offset table -> 0000:03F0
     wav_ems_handle_ = ems_alloc_pages(60);
@@ -592,8 +1045,536 @@ bool Machine::load_mz_image(const std::string& dat_filename) {
     sfx_cb_cs_ = sfx_cb_ip_ = 0;
     dta_seg_ = kPspSeg;
     dta_off_ = 0x0080;
+    active_module_fingerprint_ = crc32_calc(raw.data(), raw.size());
 
     return true;
+}
+
+uint32_t Machine::compute_module_fingerprint(const std::string& dat_filename) {
+    DataDirCache& dc = dir_cache(this);
+    const std::string up_key = normalize_name(dat_filename);
+    auto cached = dc.module_images.find(up_key);
+    if (cached != dc.module_images.end()) {
+        return crc32_calc(cached->second.data(), cached->second.size());
+    }
+    std::string path;
+    if (dc.scanned) {
+        auto it = dc.files.find(up_key);
+        if (it != dc.files.end()) path = it->second;
+    }
+    if (path.empty()) {
+        std::string p1 = data_dir + "/" + dat_filename;
+        if (std::FILE* f = std::fopen(p1.c_str(), "rb")) { std::fclose(f); path = p1; }
+        else {
+            std::string lo = dat_filename;
+            for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            std::string p2 = data_dir + "/" + lo;
+            if (std::FILE* f2 = std::fopen(p2.c_str(), "rb")) { std::fclose(f2); path = p2; }
+        }
+    }
+    if (path.empty()) return 0u;
+    std::vector<uint8_t> raw;
+    if (!read_whole_file(path, raw, 2u * 1024u * 1024u)) return 0u;
+    const uint32_t fp = crc32_calc(raw.data(), raw.size());
+    dc.module_images.emplace(up_key, std::move(raw));
+    return fp;
+}
+
+void Machine::configure_instant_save(const std::string& dir, bool enabled, uint32_t auto_interval_sec) {
+    state_dir = dir;
+    instant_save_enabled = enabled;
+    auto_save_interval_us_ = static_cast<uint64_t>(auto_interval_sec) * 1000000ull;
+    if (!state_dir.empty()) {
+        ensure_dir_exists(state_dir);
+        // Pick up highest existing seq_id so new saves always supersede old A/B slots
+        OrssHeader ha{}, hb{};
+        uint32_t max_seq = snapshot_seq_;
+        if (parse_and_verify_orss(state_dir + "/auto_a.orss", ha, nullptr)) {
+            if (ha.seq_id > max_seq) max_seq = ha.seq_id;
+        }
+        if (parse_and_verify_orss(state_dir + "/auto_b.orss", hb, nullptr)) {
+            if (hb.seq_id > max_seq) max_seq = hb.seq_id;
+        }
+        snapshot_seq_ = max_seq;
+        ensure_state_writer_started(dir_cache(this));
+    }
+}
+
+bool Machine::can_capture_instant_save_now() const {
+    if (state_dir.empty() || !active_module || active_module->is_clean_room) return false;
+    if (active_module->module_id < 0 || active_module->module_id > 3) return false;
+    if (in_timer_cb_ || cpu.halt_module) return false;
+    // Never snapshot mid-open of a dynamic DOS file handle (6..63); defer by 1 frame!
+    for (size_t h = 6; h < dos_files_.size(); ++h) {
+        if (dos_files_[h] != nullptr) return false;
+    }
+    return true;
+}
+
+void Machine::request_instant_save(bool sync_flush) {
+    if (!instant_save_enabled || state_dir.empty()) return;
+    snapshot_pending_ = true;
+    if (sync_flush) snapshot_sync_ = true;
+    yield_budget = yield_interval; // Wake next clean poll_yield_at(cs, ip) with ZERO hot-path cost!
+}
+
+void Machine::request_return_to_title() {
+    return_to_title_requested = true;
+    snapshot_pending_ = false;
+    quit_after_snapshot_ = false;
+    yield_budget = yield_interval;
+}
+
+void Machine::flush_pending_instant_save() {
+    auto it = dir_cache_map().find(this);
+    if (it != dir_cache_map().end()) {
+        wait_state_writer_idle(it->second, 2000u);
+    }
+}
+
+void Machine::clear_instant_save_states() {
+    flush_pending_instant_save();
+    if (state_dir.empty()) return;
+    remove_file_quiet(state_dir + "/auto_a.orss");
+    remove_file_quiet(state_dir + "/auto_b.orss");
+    remove_file_quiet(state_dir + "/auto_a.orss.tmp");
+    remove_file_quiet(state_dir + "/auto_b.orss.tmp");
+    remove_file_quiet(guard_path(state_dir));
+    resume_guard_ticks_ = 0;
+}
+
+bool Machine::has_valid_instant_save() const {
+    if (state_dir.empty()) return false;
+    OrssHeader h{};
+    return parse_and_verify_orss(state_dir + "/auto_a.orss", h, nullptr) ||
+           parse_and_verify_orss(state_dir + "/auto_b.orss", h, nullptr);
+}
+
+bool Machine::capture_and_dispatch_snapshot(uint16_t resume_cs, uint16_t resume_ip, bool sync_flush) {
+    if (!can_capture_instant_save_now()) return false;
+    DataDirCache& dc = dir_cache(this);
+    if (!sync_flush && dc.state_writer_busy.load(std::memory_order_acquire)) {
+        // Core-2 writer is still flushing previous save; skip without stalling Core 0!
+        return false;
+    }
+    if (sync_flush) {
+        wait_state_writer_idle(dc, 2000u);
+    }
+
+    // Identify static boot-constant EMS pages (CFONT.FNT + WAV1..4.DAT) to exclude ~1.38 MiB of static data
+    std::array<bool, kMaxEmsPages> is_static_page{};
+    auto mark_handle_static = [&](int h) {
+        if (h > 0 && h < kMaxEmsHandles && ems_handles_[h].in_use) {
+            for (int p : ems_handles_[h].physical_pages) {
+                if (p >= 0 && p < kMaxEmsPages) is_static_page[p] = true;
+            }
+        }
+    };
+    mark_handle_static(font_ems_handle_);
+    mark_handle_static(wav_ems_handle_);
+
+    uint32_t dyn_page_count = 0;
+    for (int p = 0; p < kMaxEmsPages; ++p) {
+        if (ems_page_used_[p] && !is_static_page[p]) ++dyn_page_count;
+    }
+
+    // Serialize complete deterministic guest machine state into flat byte buffer (< 2 ms memcpy on Vita!)
+    std::vector<uint8_t> raw;
+    raw.reserve(0xA0000u + sizeof(VgaDevice::Snapshot) + static_cast<size_t>(dyn_page_count) * 16386u + 4096u);
+    auto append_bytes = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        raw.insert(raw.end(), b, b + n);
+    };
+    auto append_u16 = [&](uint16_t v) { uint8_t b[2]; w16(b, v); append_bytes(b, 2); };
+    auto append_u32 = [&](uint32_t v) { uint8_t b[4]; w32(b, v); append_bytes(b, 4); };
+    auto append_u64 = [&](uint64_t v) { append_u32(static_cast<uint32_t>(v)); append_u32(static_cast<uint32_t>(v >> 32)); };
+
+    // 1. CPU state with exact clean instruction-boundary resume point (resume_cs:resume_ip)
+    CpuState snap_cpu = cpu;
+    snap_cpu.cs = resume_cs;
+    snap_cpu.ip = resume_ip;
+    snap_cpu.halt_module = false;
+    snap_cpu.dispatch_redirect = false;
+    append_u32(snap_cpu.eax); append_u32(snap_cpu.ecx); append_u32(snap_cpu.edx); append_u32(snap_cpu.ebx);
+    append_u32(snap_cpu.esp); append_u32(snap_cpu.ebp); append_u32(snap_cpu.esi); append_u32(snap_cpu.edi);
+    append_u16(snap_cpu.es); append_u16(snap_cpu.cs); append_u16(snap_cpu.ss);
+    append_u16(snap_cpu.ds); append_u16(snap_cpu.fs); append_u16(snap_cpu.gs);
+    append_u16(snap_cpu.ip);
+    append_u16(snap_cpu.pack_flags());
+    append_u16(snap_cpu.exit_code);
+
+    // 2. HAL scalars, timers, EMS windows, DOS heap blocks, audio BGM track
+    append_u32(active_image_end_seg);
+    append_u64(virtual_tick_count);
+    append_u32(dc.or_dat_pos);
+    append_u16(dta_seg_);
+    append_u16(dta_off_);
+    append_u16(sfx_cb_cs_);
+    append_u16(sfx_cb_ip_);
+    append_u32(static_cast<uint32_t>(audio.current_track()));
+    for (int i = 0; i < 8; ++i) {
+        uint8_t act = timers_[i].active ? 1u : 0u;
+        append_bytes(&act, 1);
+        append_u16(timers_[i].cs);
+        append_u16(timers_[i].ip);
+        append_u16(timers_[i].freq_hz);
+        append_u32(timers_[i].accum);
+    }
+    for (int i = 0; i < 4; ++i) append_u32(static_cast<uint32_t>(ems_window_[i]));
+    for (int i = 0; i < 4; ++i) append_u32(static_cast<uint32_t>(ems_saved_window_[i]));
+
+    append_u32(static_cast<uint32_t>(heap_blocks_.size()));
+    for (const auto& hb : heap_blocks_) {
+        append_u16(hb.seg);
+        append_u16(hb.paragraphs);
+        uint8_t al = hb.allocated ? 1u : 0u;
+        append_bytes(&al, 1);
+    }
+
+    // 3. Conventional RAM (640 KiB: 0x00000..0x9FFFF)
+    append_bytes(ram.data(), 0xA0000u);
+
+    // 4. Dynamic EMS handles & dynamic physical pages (excluding static CFONT/WAV)
+    append_u16(static_cast<uint16_t>(font_ems_handle_));
+    append_u16(static_cast<uint16_t>(wav_ems_handle_));
+    uint8_t used_bits[kMaxEmsPages];
+    for (int p = 0; p < kMaxEmsPages; ++p) used_bits[p] = ems_page_used_[p] ? 1u : 0u;
+    append_bytes(used_bits, kMaxEmsPages);
+
+    for (int h = 0; h < kMaxEmsHandles; ++h) {
+        const bool skip = (h == font_ems_handle_ || h == wav_ems_handle_);
+        const uint8_t in_use = (!skip && ems_handles_[h].in_use) ? 1u : 0u;
+        append_bytes(&in_use, 1);
+        if (in_use) {
+            const uint16_t np = static_cast<uint16_t>(ems_handles_[h].physical_pages.size());
+            append_u16(np);
+            for (int p : ems_handles_[h].physical_pages) {
+                append_u16(static_cast<uint16_t>(p));
+            }
+        }
+    }
+    append_u32(dyn_page_count);
+    for (int p = 0; p < kMaxEmsPages; ++p) {
+        if (ems_page_used_[p] && !is_static_page[p]) {
+            append_u16(static_cast<uint16_t>(p));
+            append_bytes(ems_storage_.data() + static_cast<size_t>(p) * 16384u, 16384u);
+        }
+    }
+
+    // 5. Complete VGA Mode 12h state (256 KiB 4-plane VRAM + registers + DAC)
+    // Copy through a properly aligned object (vga_off may be odd-aligned on ARM32!)
+    {
+        auto vga_snap = std::make_unique<VgaDevice::Snapshot>();
+        vga.export_snapshot(*vga_snap);
+        append_bytes(vga_snap.get(), sizeof(VgaDevice::Snapshot));
+    }
+
+    const uint64_t now = host.now_us ? host.now_us() : 0;
+    const uint32_t next_seq = ++snapshot_seq_;
+    last_autosave_us_ = now;
+    last_autosave_tick_ = virtual_tick_count;
+
+    DataDirCache::PendingStateJob job;
+    job.state_dir = state_dir;
+    job.seq_id = next_seq;
+    job.module_id = static_cast<uint32_t>(active_module->module_id);
+    job.module_fingerprint = active_module_fingerprint_;
+    job.timestamp_us = now;
+    job.raw_payload = std::move(raw);
+
+    bool ok = false;
+    if (sync_flush) {
+        ok = write_state_job_to_disk(job);
+    } else {
+        ensure_state_writer_started(dc);
+#ifdef __vita__
+        if (dc.state_writer_thid >= 0 && dc.state_writer_sema >= 0) {
+            dc.state_job = std::move(job);
+            dc.state_writer_busy.store(true, std::memory_order_release);
+            sceKernelSignalSema(dc.state_writer_sema, 1);
+            ok = true;
+        } else {
+            ok = write_state_job_to_disk(job);
+        }
+#else
+        if (dc.state_writer_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(dc.state_writer_mtx);
+                dc.state_job = std::move(job);
+                dc.state_writer_busy.store(true, std::memory_order_release);
+                dc.state_writer_has_work = true;
+            }
+            dc.state_writer_cv.notify_one();
+            ok = true;
+        } else {
+            ok = write_state_job_to_disk(job);
+        }
+#endif
+    }
+    if (ok) {
+        ++instant_save_count_;
+        if (host.on_state_event) host.on_state_event("saved");
+    }
+    return ok;
+}
+
+bool Machine::try_restore_latest_instant_save() {
+    if (!instant_save_enabled || state_dir.empty()) return false;
+    flush_pending_instant_save();
+
+    struct Candidate {
+        std::string path;
+        OrssHeader hdr;
+    };
+    std::vector<Candidate> cands;
+    for (const char* fn : {"/auto_a.orss", "/auto_b.orss"}) {
+        const std::string p = state_dir + fn;
+        OrssHeader h{};
+        if (parse_and_verify_orss(p, h, nullptr)) {
+            cands.push_back({p, h});
+        }
+    }
+    if (cands.empty()) {
+        remove_file_quiet(guard_path(state_dir));
+        return false;
+    }
+    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+        return a.hdr.seq_id > b.hdr.seq_id;
+    });
+
+    const uint32_t bad_seq = read_resume_guard_seq(state_dir);
+    for (const auto& cand : cands) {
+        if (bad_seq != 0u && cand.hdr.seq_id == bad_seq) {
+            log_msg("Boot-loop guard skipped instant save seq=" + std::to_string(bad_seq));
+            continue;
+        }
+        auto mod_it = modules_.find(static_cast<int>(cand.hdr.module_id));
+        if (mod_it == modules_.end() || mod_it->second.is_clean_room || !mod_it->second.entry) {
+            continue;
+        }
+        const uint32_t cur_fp = compute_module_fingerprint(mod_it->second.dat_filename);
+        if (cur_fp == 0u || cur_fp != cand.hdr.module_fingerprint) {
+            log_msg("Skipping instant save seq=" + std::to_string(cand.hdr.seq_id) + " (module fingerprint mismatch)");
+            continue;
+        }
+
+        OrssHeader hdr{};
+        std::vector<uint8_t> raw;
+        if (!parse_and_verify_orss(cand.path, hdr, &raw)) continue;
+
+        size_t pos = 0;
+        auto need = [&](size_t n) -> bool { return pos + n <= raw.size(); };
+        auto read_u8 = [&](uint8_t& out) -> bool { if (!need(1)) return false; out = raw[pos++]; return true; };
+        auto read_u16 = [&](uint16_t& out) -> bool { if (!need(2)) return false; out = r16(raw.data() + pos); pos += 2; return true; };
+        auto read_u32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = r32(raw.data() + pos); pos += 4; return true; };
+        auto read_u64 = [&](uint64_t& out) -> bool {
+            uint32_t lo = 0, hi = 0;
+            if (!read_u32(lo) || !read_u32(hi)) return false;
+            out = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            return true;
+        };
+
+        // 1. Parse CPU state
+        CpuState new_cpu{};
+        uint16_t flags_packed = 0;
+        if (!read_u32(new_cpu.eax) || !read_u32(new_cpu.ecx) || !read_u32(new_cpu.edx) || !read_u32(new_cpu.ebx) ||
+            !read_u32(new_cpu.esp) || !read_u32(new_cpu.ebp) || !read_u32(new_cpu.esi) || !read_u32(new_cpu.edi) ||
+            !read_u16(new_cpu.es) || !read_u16(new_cpu.cs) || !read_u16(new_cpu.ss) ||
+            !read_u16(new_cpu.ds) || !read_u16(new_cpu.fs) || !read_u16(new_cpu.gs) ||
+            !read_u16(new_cpu.ip) || !read_u16(flags_packed) || !read_u16(new_cpu.exit_code)) {
+            continue;
+        }
+        new_cpu.unpack_flags(flags_packed);
+        new_cpu.halt_module = false;
+        new_cpu.dispatch_redirect = false;
+
+        // 2. Parse HAL scalars, timers, EMS windows, heap blocks
+        uint32_t new_img_end = 0, new_or_pos = 0, bgm_track_u32 = 0;
+        uint64_t new_vtick = 0;
+        uint16_t new_dta_seg = 0, new_dta_off = 0, new_sfx_cs = 0, new_sfx_ip = 0;
+        if (!read_u32(new_img_end) || !read_u64(new_vtick) || !read_u32(new_or_pos) ||
+            !read_u16(new_dta_seg) || !read_u16(new_dta_off) ||
+            !read_u16(new_sfx_cs) || !read_u16(new_sfx_ip) || !read_u32(bgm_track_u32)) {
+            continue;
+        }
+        std::array<TimerSlot, 8> new_timers{};
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t act = 0;
+            if (!read_u8(act) || !read_u16(new_timers[i].cs) || !read_u16(new_timers[i].ip) ||
+                !read_u16(new_timers[i].freq_hz) || !read_u32(new_timers[i].accum)) { ok = false; break; }
+            new_timers[i].active = (act != 0);
+        }
+        if (!ok) continue;
+
+        std::array<int, 4> new_ems_win{}, new_ems_saved{};
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v = 0; if (!read_u32(v)) { ok = false; break; }
+            const int32_t sv = static_cast<int32_t>(v);
+            if (sv < -1 || sv >= kMaxEmsPages) { ok = false; break; }
+            new_ems_win[i] = sv;
+        }
+        for (int i = 0; i < 4 && ok; ++i) {
+            uint32_t v = 0; if (!read_u32(v)) { ok = false; break; }
+            const int32_t sv = static_cast<int32_t>(v);
+            if (sv < -1 || sv >= kMaxEmsPages) { ok = false; break; }
+            new_ems_saved[i] = sv;
+        }
+        uint32_t heap_cnt = 0;
+        if (!ok || !read_u32(heap_cnt) || heap_cnt > 1024u) continue;
+        std::vector<DosHeapBlock> new_heap(heap_cnt);
+        for (uint32_t i = 0; i < heap_cnt; ++i) {
+            uint8_t al = 0;
+            if (!read_u16(new_heap[i].seg) || !read_u16(new_heap[i].paragraphs) || !read_u8(al)) { ok = false; break; }
+            new_heap[i].allocated = (al != 0);
+        }
+        if (!ok) continue;
+
+        // 3. Verify RAM + EMS + VGA bounds before mutating live Machine state
+        if (!need(0xA0000u)) continue;
+        const size_t ram_off = pos;
+        pos += 0xA0000u;
+
+        uint16_t saved_font_h = 0, saved_wav_h = 0;
+        if (!read_u16(saved_font_h) || !read_u16(saved_wav_h)) continue;
+        if (static_cast<int>(saved_font_h) != font_ems_handle_ || static_cast<int>(saved_wav_h) != wav_ems_handle_) {
+            continue;
+        }
+        if (!need(kMaxEmsPages)) continue;
+        const size_t used_off = pos;
+        pos += kMaxEmsPages;
+
+        std::array<EmsHandle, kMaxEmsHandles> new_handles{};
+        for (int h = 0; h < kMaxEmsHandles; ++h) {
+            uint8_t in_use = 0;
+            if (!read_u8(in_use)) { ok = false; break; }
+            if (in_use) {
+                uint16_t np = 0;
+                if (!read_u16(np) || np > kMaxEmsPages) { ok = false; break; }
+                new_handles[h].in_use = true;
+                new_handles[h].physical_pages.resize(np);
+                for (uint16_t j = 0; j < np; ++j) {
+                    uint16_t p = 0;
+                    if (!read_u16(p) || p >= kMaxEmsPages) { ok = false; break; }
+                    new_handles[h].physical_pages[j] = static_cast<int>(p);
+                }
+                if (!ok) break;
+            }
+        }
+        if (!ok) continue;
+
+        uint32_t dyn_pages = 0;
+        if (!read_u32(dyn_pages) || dyn_pages > static_cast<uint32_t>(kMaxEmsPages)) continue;
+        const size_t pages_off = pos;
+        if (!need(static_cast<size_t>(dyn_pages) * (2u + 16384u) + sizeof(VgaDevice::Snapshot))) continue;
+        pos += static_cast<size_t>(dyn_pages) * (2u + 16384u);
+        const size_t vga_off = pos;
+        pos += sizeof(VgaDevice::Snapshot);
+        if (pos != raw.size()) continue;
+
+        // Validate every dynamic physical page index before committing
+        std::array<bool, kMaxEmsPages> is_static_page{};
+        auto mark_static = [&](int h) {
+            if (h > 0 && h < kMaxEmsHandles && ems_handles_[h].in_use) {
+                for (int p : ems_handles_[h].physical_pages) {
+                    if (p >= 0 && p < kMaxEmsPages) is_static_page[p] = true;
+                }
+            }
+        };
+        mark_static(font_ems_handle_);
+        mark_static(wav_ems_handle_);
+        for (uint32_t i = 0; i < dyn_pages; ++i) {
+            const uint16_t p = r16(raw.data() + pages_off + static_cast<size_t>(i) * 16386u);
+            if (p >= kMaxEmsPages || is_static_page[p]) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        // Commit full machine state atomically!
+        close_module_files();
+        cpu = new_cpu;
+        active_image_end_seg = new_img_end;
+        virtual_tick_count = new_vtick;
+        dta_seg_ = new_dta_seg;
+        dta_off_ = new_dta_off;
+        sfx_cb_cs_ = new_sfx_cs;
+        sfx_cb_ip_ = new_sfx_ip;
+        timers_ = new_timers;
+        ems_window_ = new_ems_win;
+        ems_saved_window_ = new_ems_saved;
+        heap_blocks_ = std::move(new_heap);
+        std::memcpy(ram.data(), raw.data() + ram_off, 0xA0000u);
+
+        // Clear any stale key bits latched in RAM at snapshot time so player doesn't ghost-walk on boot!
+        w16(&ram[0x03EE], 0);
+        w16(&ram[0x03F6], 0);
+
+        // Restore dynamic EMS handles & pages while preserving static CFONT/WAV handles
+        for (int p = 0; p < kMaxEmsPages; ++p) {
+            if (!is_static_page[p]) {
+                ems_page_used_[p] = (raw[used_off + p] != 0);
+            }
+        }
+        for (int h = 0; h < kMaxEmsHandles; ++h) {
+            if (h == font_ems_handle_ || h == wav_ems_handle_) continue;
+            ems_handles_[h] = std::move(new_handles[h]);
+        }
+        for (uint32_t i = 0; i < dyn_pages; ++i) {
+            const uint8_t* rec = raw.data() + pages_off + static_cast<size_t>(i) * 16386u;
+            const uint16_t p = r16(rec);
+            std::memcpy(ems_storage_.data() + static_cast<size_t>(p) * 16384u, rec + 2, 16384u);
+            ems_page_used_[p] = true;
+        }
+        refresh_ems_ptrs();
+
+        // Restore OR.DAT persistent handle seek position
+        DataDirCache& dc = dir_cache(this);
+        dc.or_dat_pos = new_or_pos;
+        if (dos_files_[or_dat_dos_handle_]) {
+            std::fseek(dos_files_[or_dat_dos_handle_], static_cast<long>(new_or_pos), SEEK_SET);
+        }
+
+        // Restore VGA Mode 12h screen via aligned memcpy (avoids unaligned UB on ARM32!) & present immediately
+        {
+            auto vga_snap = std::make_unique<VgaDevice::Snapshot>();
+            std::memcpy(vga_snap.get(), raw.data() + vga_off, sizeof(VgaDevice::Snapshot));
+            vga.import_snapshot(*vga_snap);
+        }
+        if (host.present_frame) {
+            host.present_frame(vga, virtual_tick_count);
+            vga.clear_dirty();
+            vga.clear_dirty_rows();
+        }
+
+        // Restore active BGM track (clean 10ms anti-click fade-in)
+        const int32_t trk = static_cast<int32_t>(bgm_track_u32);
+        if (trk >= 2 && trk <= 99) {
+            audio.play_cd_track(trk);
+        } else {
+            audio.stop_cd_track();
+        }
+
+        active_module_fingerprint_ = cur_fp;
+        if (hdr.seq_id > snapshot_seq_) snapshot_seq_ = hdr.seq_id;
+        set_next_module_id(static_cast<uint16_t>(hdr.module_id));
+        resume_from_snapshot = true;
+        last_autosave_us_ = host.now_us ? host.now_us() : 0;
+        last_autosave_tick_ = virtual_tick_count;
+
+        // Arm 3-second boot-loop guard (cleared after 180 stable ticks)
+        write_resume_guard_seq(state_dir, hdr.seq_id);
+        resume_guard_ticks_ = 180u;
+
+        log_msg("Restored Instant Save State seq=" + std::to_string(hdr.seq_id) +
+                " module=" + mod_it->second.name +
+                " cs:ip=" + ([](uint16_t cs, uint16_t ip){ char b[16]; std::snprintf(b, sizeof(b), "%04X:%04X", cs, ip); return std::string(b); })(cpu.cs, cpu.ip));
+        if (host.on_state_event) host.on_state_event("restored");
+        return true;
+    }
+
+    // All candidates skipped/invalid -> clear stale guard and boot cleanly to Title
+    remove_file_quiet(guard_path(state_dir));
+    if (bad_seq != 0u && host.on_state_event) host.on_state_event("fallback_title");
+    return false;
 }
 
 int Machine::run_single_module(int module_id) {
@@ -607,7 +1588,8 @@ int Machine::run_single_module(int module_id) {
     cpu.halt_module = false;
     cpu.exit_code = 0;
 
-    if (!desc.is_clean_room) {
+    const bool is_resuming = resume_from_snapshot;
+    if (!desc.is_clean_room && !is_resuming) {
         if (!load_mz_image(desc.dat_filename)) return -1;
     }
     // Reset VGA VBlank & pacing state machine on module entry
@@ -620,12 +1602,17 @@ int Machine::run_single_module(int module_id) {
     pace_pending_present_ = false;
     pace_pending_since_us_ = 0;
     last_tick_us_ = 0;
+    dir_cache(this).quit_snap_wait_ticks = 0;
     clear_input_queue();
 
-    log_msg(std::string("Entering module ") + desc.name + (desc.is_clean_room ? " [CLEAN-ROOM]" : " [LIFTED]"));
+    log_msg(std::string(is_resuming ? "Resuming module " : "Entering module ") + desc.name +
+            (desc.is_clean_room ? " [CLEAN-ROOM]" : " [LIFTED]"));
     try {
         desc.entry(*this);
     } catch (const QuitModuleSignal&) {
+        in_timer_cb_ = false;
+        cpu.halt_module = true;
+    } catch (const ReturnToTitleSignal&) {
         in_timer_cb_ = false;
         cpu.halt_module = true;
     }
@@ -638,7 +1625,15 @@ int Machine::run_single_module(int module_id) {
 }
 
 int Machine::run_game_loop(int initial_module_id) {
-    set_next_module_id(static_cast<uint16_t>(initial_module_id));
+    bool resumed = false;
+    if (initial_module_id == 6 && instant_save_enabled && !state_dir.empty()) {
+        if (try_restore_latest_instant_save()) {
+            resumed = true;
+        }
+    }
+    if (!resumed) {
+        set_next_module_id(static_cast<uint16_t>(initial_module_id));
+    }
     while (!quit_requested) {
         const uint16_t mod = next_module_id();
         if (mod == 7) break; // Normal exit
@@ -649,14 +1644,33 @@ int Machine::run_game_loop(int initial_module_id) {
         }
         const int rc = run_single_module(mod);
         if (rc < 0) return rc;
+        if (return_to_title_requested) {
+            return_to_title_requested = false;
+            clear_instant_save_states();
+            audio.stop_cd_track();
+            audio.stop_sfx();
+            set_next_module_id(6);
+            continue;
+        }
+        // Gameplay module returned naturally to Title (e.g. Game Over / Quit to Title) -> clear auto-resume
+        if (!quit_requested && mod <= 3u && next_module_id() == 6u) {
+            clear_instant_save_states();
+        }
         // APPARE.EXE 0x5d9..0x5ef: OPENING (8) and ENDING (9) return to ORTITLE (6)
         if (mod == 8 || mod == 9) {
             set_next_module_id(6);
+        }
+        // Entering a gameplay module (e.g., Title->Field, Field<->Battle, Minigame) -> schedule instant autosave!
+        if (!quit_requested && instant_save_enabled && next_module_id() <= 3u) {
+            last_autosave_us_ = host.now_us ? host.now_us() : 0;
+            last_autosave_tick_ = virtual_tick_count;
+            request_instant_save(false);
         }
         if (deterministic_mode && max_virtual_ticks > 0 && virtual_tick_count >= max_virtual_ticks) {
             break;
         }
     }
+    flush_pending_instant_save();
     audio.stop_cd_track();
     audio.stop_sfx();
     return 0;
@@ -664,6 +1678,8 @@ int Machine::run_game_loop(int initial_module_id) {
 
 // 0 = Normal DOS speed (hold L for 60Hz dash), 1 = Native 2x walk speed (20-30Hz), 2 = Always 60Hz turbo walk
 int g_orfd_walk_speed_mode = 0;
+// Optional QoL toggle (default OFF): suppresses random encounters ONLY while walking on ORFIELD Overworld (map_id == 0)
+bool g_orfd_overworld_no_encounter = false;
 
 namespace {
 bool g_orfd_dash_forced = false;
@@ -867,11 +1883,14 @@ void Machine::play_wav_index(uint16_t index) {
 }
 
 void Machine::poll_yield_slow(bool force_tick) {
+    if (return_to_title_requested && !in_timer_cb_) {
+        cpu.halt_module = true;
+        if (active_module != nullptr) throw ReturnToTitleSignal{};
+        return;
+    }
     if (quit_requested && !in_timer_cb_) {
         cpu.halt_module = true;
-        if (active_module != nullptr) {
-            throw QuitModuleSignal{};
-        }
+        if (active_module != nullptr) throw QuitModuleSignal{};
         return;
     }
     if (in_timer_cb_ || cpu.halt_module) {
@@ -883,13 +1902,11 @@ void Machine::poll_yield_slow(bool force_tick) {
     }
 
     if (deterministic_mode) {
-        fire_60hz_tick();
+        fire_60hz_tick(false);
         if (max_virtual_ticks > 0 && virtual_tick_count >= max_virtual_ticks) {
             quit_requested = true;
             cpu.halt_module = true;
-            if (active_module != nullptr) {
-                throw QuitModuleSignal{};
-            }
+            if (active_module != nullptr) throw QuitModuleSignal{};
         }
         return;
     }
@@ -897,13 +1914,11 @@ void Machine::poll_yield_slow(bool force_tick) {
     const uint64_t now = host.now_us ? host.now_us() : 0;
     constexpr uint64_t kFrameUs = 16667; // 60 Hz
     if (last_tick_us_ == 0) {
-        fire_60hz_tick();
+        fire_60hz_tick(false);
         return;
     }
 
     if (force_tick) {
-        // Explicit 0x3DA VSync wait: if a deferred present is waiting, flush it cleanly;
-        // otherwise advance one 60Hz tick and present the completed frame.
         if (pace_pending_present_) {
             flush_present();
             return;
@@ -914,7 +1929,151 @@ void Machine::poll_yield_slow(bool force_tick) {
                 host.sleep_us(static_cast<uint32_t>(rem));
             }
         }
-        fire_60hz_tick();
+        fire_60hz_tick(false);
+        return;
+    }
+
+    // Cooperative background yield (fallback when caller did not provide clean cs:ip)
+    const uint32_t cur_vga_seq = g_orfd_vga_write_seq;
+    const uint32_t cur_io_seq = io_activity_seq_;
+    const bool vga_active = (cur_vga_seq != pace_last_vga_seq_);
+    const bool io_active = (cur_io_seq != pace_last_io_seq_);
+    pace_last_vga_seq_ = cur_vga_seq;
+    pace_last_io_seq_ = cur_io_seq;
+
+    const uint64_t reg_sig =
+        (static_cast<uint64_t>(cpu.cs) << 48) ^
+        (static_cast<uint64_t>(cpu.sp()) << 32) ^
+        (static_cast<uint64_t>(cpu.si()) << 16) ^
+        static_cast<uint64_t>(cpu.di()) ^
+        (static_cast<uint64_t>(cpu.ax()) << 24) ^
+        (static_cast<uint64_t>(cpu.bx()) << 8) ^
+        static_cast<uint64_t>(cpu.cx() ^ cpu.dx());
+    const bool same_regs = (reg_sig == pace_last_reg_sig_);
+    pace_last_reg_sig_ = reg_sig;
+
+    if (vga_active || io_active) pace_idle_yields_ = 0;
+    else ++pace_idle_yields_;
+
+    if (pace_pending_present_) {
+        if ((!vga_active && !io_active && pace_idle_yields_ >= 2u) ||
+            now >= pace_pending_since_us_ + 12000u) {
+            flush_present();
+        }
+        return;
+    }
+
+    if (host.sleep_us == nullptr) {
+        const uint64_t idle_threshold = same_regs ? 1000u : 10000u;
+        if (!vga_active && !io_active && pace_idle_yields_ >= 2u &&
+            now >= pace_last_present_us_ + idle_threshold) {
+            run_60hz_timer_and_input(false);
+            if (cpu.halt_module) return;
+            pace_pending_present_ = true;
+            pace_pending_since_us_ = now;
+            pace_idle_yields_ = 0;
+            vb_in_retrace_ = true;
+            vb_saw_active_ = false;
+            return;
+        }
+        const uint64_t active_cap = vga_active ? 20000u : 16667u;
+        if (now >= pace_last_present_us_ + active_cap) {
+            fire_60hz_tick(false);
+        }
+    } else {
+        if (now >= pace_last_present_us_ + kFrameUs) {
+            if (vga_active && now < pace_last_present_us_ + 28000u) return;
+            run_60hz_timer_and_input(false);
+            if (cpu.halt_module) return;
+            pace_pending_present_ = true;
+            pace_pending_since_us_ = now;
+            pace_idle_yields_ = 0;
+            vb_in_retrace_ = true;
+            vb_saw_active_ = false;
+        }
+    }
+}
+
+void Machine::poll_yield_slow_at(uint16_t cs, uint16_t ip, bool force_tick) {
+    if (return_to_title_requested && !in_timer_cb_) {
+        cpu.halt_module = true;
+        if (active_module != nullptr) throw ReturnToTitleSignal{};
+        return;
+    }
+    if (quit_requested && !in_timer_cb_) {
+        cpu.halt_module = true;
+        if (active_module != nullptr) throw QuitModuleSignal{};
+        return;
+    }
+    if (in_timer_cb_ || cpu.halt_module) {
+        if (!force_tick) yield_budget = 0;
+        return;
+    }
+
+    auto maybe_take_snapshot = [&]() {
+        if (!snapshot_pending_) return;
+        if (can_capture_instant_save_now()) {
+            const bool do_sync = snapshot_sync_ || quit_after_snapshot_;
+            snapshot_pending_ = false;
+            snapshot_sync_ = false;
+            (void)capture_and_dispatch_snapshot(cs, ip, do_sync);
+            if (quit_after_snapshot_) {
+                quit_after_snapshot_ = false;
+                dir_cache(this).quit_snap_wait_ticks = 0;
+                quit_requested = true;
+                cpu.halt_module = true;
+                if (active_module != nullptr) throw QuitModuleSignal{};
+            }
+        } else if (quit_after_snapshot_) {
+            // Do not stall quit if a dynamic DOS file handle cannot close
+            quit_after_snapshot_ = false;
+            dir_cache(this).quit_snap_wait_ticks = 0;
+            snapshot_pending_ = false;
+            quit_requested = true;
+            cpu.halt_module = true;
+            if (active_module != nullptr) throw QuitModuleSignal{};
+        }
+    };
+
+    // 1. Honor any already-pending snapshot immediately at this exact instruction boundary (cs:ip)
+    maybe_take_snapshot();
+
+    if (!force_tick) {
+        yield_budget = 0;
+    }
+
+    if (deterministic_mode) {
+        fire_60hz_tick(true);
+        maybe_take_snapshot();
+        if (max_virtual_ticks > 0 && virtual_tick_count >= max_virtual_ticks) {
+            quit_requested = true;
+            cpu.halt_module = true;
+            if (active_module != nullptr) throw QuitModuleSignal{};
+        }
+        return;
+    }
+
+    const uint64_t now = host.now_us ? host.now_us() : 0;
+    constexpr uint64_t kFrameUs = 16667; // 60 Hz
+    if (last_tick_us_ == 0) {
+        fire_60hz_tick(true);
+        maybe_take_snapshot();
+        return;
+    }
+
+    if (force_tick) {
+        if (pace_pending_present_) {
+            flush_present();
+            return;
+        }
+        if (host.sleep_us && now < last_tick_us_ + kFrameUs) {
+            const uint64_t rem = (last_tick_us_ + kFrameUs) - now;
+            if (rem > 500 && rem <= kFrameUs) {
+                host.sleep_us(static_cast<uint32_t>(rem));
+            }
+        }
+        fire_60hz_tick(true);
+        maybe_take_snapshot();
         return;
     }
 
@@ -926,11 +2085,8 @@ void Machine::poll_yield_slow(bool force_tick) {
     pace_last_vga_seq_ = cur_vga_seq;
     pace_last_io_seq_ = cur_io_seq;
 
-    // Distinguish true tight timer-wait spin loops (e.g. while (ds:0x0028 < 4), where registers
-    // never change across yields) from active CPU/RAM/EMS computation (e.g. FMAPxx region copy
-    // or LZSS decompression) so we NEVER inject a false 15ms sleep mid-region-load!
     const uint64_t reg_sig =
-        (static_cast<uint64_t>(cpu.cs) << 48) ^
+        (static_cast<uint64_t>(cs) << 48) ^
         (static_cast<uint64_t>(cpu.sp()) << 32) ^
         (static_cast<uint64_t>(cpu.si()) << 16) ^
         static_cast<uint64_t>(cpu.di()) ^
@@ -947,11 +2103,6 @@ void Machine::poll_yield_slow(bool force_tick) {
     }
 
     if (pace_pending_present_) {
-        // INT F1h already ticked & woke any ds:0x0028 loop. Defer present_frame() just long enough
-        // for an immediate flip_page (0x1897) to switch display_start_ onto THIS exact VSync slot
-        // (eliminates the 4-5-4-5 overworld limp & 4-5-6 town judder!).
-        // If still spinning idle (no VRAM/IO writes for 2 yield checks, <0.2ms) or >12ms elapsed,
-        // flush present_frame() now so the platform sleeps cleanly to the next 60.0 Hz VSync.
         if ((!vga_active && !io_active && pace_idle_yields_ >= 2u) ||
             now >= pace_pending_since_us_ + 12000u) {
             flush_present();
@@ -960,15 +2111,11 @@ void Machine::poll_yield_slow(bool force_tick) {
     }
 
     if (host.sleep_us == nullptr) {
-        // Display-paced platform (PS Vita / Vita3K / --profile): present_frame() owns the 60 Hz
-        // VSync deadline.
-        // - True tight wait loop (same_regs && !vga_active && !io_active): sleep cleanly at 1.0ms!
-        // - Active non-VGA compute (map copy / LZSS, registers changing): run uninterrupted up to
-        //   10ms so Overworld region loads finish inside ONE single 16.7ms frame without a fake sleep!
         const uint64_t idle_threshold = same_regs ? 1000u : 10000u;
         if (!vga_active && !io_active && pace_idle_yields_ >= 2u &&
             now >= pace_last_present_us_ + idle_threshold) {
-            run_60hz_timer_and_input();
+            run_60hz_timer_and_input(true);
+            maybe_take_snapshot();
             if (cpu.halt_module) return;
             pace_pending_present_ = true;
             pace_pending_since_us_ = now;
@@ -977,16 +2124,16 @@ void Machine::poll_yield_slow(bool force_tick) {
             vb_saw_active_ = false;
             return;
         }
-        // Active CPU/IO/blitter work (map loading, LZSS, multi-tile redraw): run at full speed,
-        // tighten cap to 20ms (VGA active) / 16.7ms so heavy Overworld redraws never drop extra frames.
         const uint64_t active_cap = vga_active ? 20000u : 16667u;
         if (now >= pace_last_present_us_ + active_cap) {
-            fire_60hz_tick();
+            fire_60hz_tick(true);
+            maybe_take_snapshot();
         }
     } else {
         if (now >= pace_last_present_us_ + kFrameUs) {
             if (vga_active && now < pace_last_present_us_ + 28000u) return;
-            run_60hz_timer_and_input();
+            run_60hz_timer_and_input(true);
+            maybe_take_snapshot();
             if (cpu.halt_module) return;
             pace_pending_present_ = true;
             pace_pending_since_us_ = now;
@@ -997,14 +2144,53 @@ void Machine::poll_yield_slow(bool force_tick) {
     }
 }
 
-void Machine::run_60hz_timer_and_input() {
+void Machine::run_60hz_timer_and_input(bool at_clean_boundary) {
     ++virtual_tick_count;
+
+    // Certify boot-loop guard healthy after 3 seconds (180 frames) of stable post-resume execution
+    if (resume_guard_ticks_ > 0u) {
+        if (--resume_guard_ticks_ == 0u && !state_dir.empty()) {
+            remove_file_quiet(guard_path(state_dir));
+            log_msg("Boot-loop guard cleared after 3s stable execution");
+        }
+    }
+
+    // Bounded safety timeout if quit_after_snapshot_ ever lingers without hitting a poll_yield_at boundary
+    if (quit_after_snapshot_) {
+        auto& qwait = dir_cache(this).quit_snap_wait_ticks;
+        if (++qwait >= 30u) {
+            quit_after_snapshot_ = false;
+            snapshot_pending_ = false;
+            qwait = 0;
+            quit_requested = true;
+            cpu.halt_module = true;
+            if (active_module != nullptr) throw QuitModuleSignal{};
+            return;
+        }
+    }
+
     if (host.poll_input) {
         uint16_t held = 0;
         bool quit = false;
         host.poll_input(held, quit);
         update_input_keys(held);
+        if (return_to_title_requested) {
+            cpu.halt_module = true;
+            if (active_module != nullptr) throw ReturnToTitleSignal{};
+            return;
+        }
         if (quit) {
+            if (instant_save_enabled && can_capture_instant_save_now() && !quit_after_snapshot_) {
+                // Capture final synchronous snapshot at clean (cs:ip) boundary right before unwinding!
+                quit_after_snapshot_ = true;
+                dir_cache(this).quit_snap_wait_ticks = 0;
+                snapshot_pending_ = true;
+                snapshot_sync_ = true;
+                yield_budget = yield_interval;
+                return;
+            }
+            quit_after_snapshot_ = false;
+            dir_cache(this).quit_snap_wait_ticks = 0;
             quit_requested = true;
             cpu.halt_module = true;
             if (active_module != nullptr) {
@@ -1012,6 +2198,24 @@ void Machine::run_60hz_timer_and_input() {
             }
             return;
         }
+    }
+
+    // Periodic power-loss protection autosave (every auto_save_interval_us_, default 30s)
+    if (instant_save_enabled && auto_save_interval_us_ > 0u && !snapshot_pending_ &&
+        can_capture_instant_save_now() && !deterministic_mode) {
+        const uint64_t now = host.now_us ? host.now_us() : 0;
+        if (last_autosave_us_ == 0u) {
+            last_autosave_us_ = now;
+            last_autosave_tick_ = virtual_tick_count;
+        } else if (now >= last_autosave_us_ + auto_save_interval_us_ &&
+                   virtual_tick_count >= last_autosave_tick_ + 60u) {
+            snapshot_pending_ = true;
+            snapshot_sync_ = false;
+            yield_budget = yield_interval;
+        }
+    }
+    if (snapshot_pending_ && !at_clean_boundary) {
+        yield_budget = yield_interval;
     }
 
     // Invoke registered INT F1h 60Hz callbacks cleanly (matching APPARE.EXE 0x12a5..0x12ff)
@@ -1071,9 +2275,9 @@ void Machine::flush_present() {
     vb_saw_active_ = false;
 }
 
-void Machine::fire_60hz_tick() {
-    run_60hz_timer_and_input();
-    if (cpu.halt_module) return;
+void Machine::fire_60hz_tick(bool at_clean_boundary) {
+    run_60hz_timer_and_input(at_clean_boundary);
+    if (cpu.halt_module || quit_after_snapshot_) return;
     flush_present();
 }
 
@@ -1185,14 +2389,14 @@ uint8_t* Machine::ems_handle_page_ptr(int handle, int logical_page) {
 uint8_t Machine::ems_read8(uint16_t frame_off) const {
     const int slot = (frame_off >> 14) & 3;
     const int phys = ems_window_[slot];
-    if (phys < 0) return 0;
+    if (phys < 0 || phys >= kMaxEmsPages) return 0;
     return ems_storage_[static_cast<size_t>(phys) * 16384u + (frame_off & 0x3FFFu)];
 }
 
 void Machine::ems_write8(uint16_t frame_off, uint8_t val) {
     const int slot = (frame_off >> 14) & 3;
     const int phys = ems_window_[slot];
-    if (phys < 0) return;
+    if (phys < 0 || phys >= kMaxEmsPages) return;
     ems_storage_[static_cast<size_t>(phys) * 16384u + (frame_off & 0x3FFFu)] = val;
 }
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Generate compact 4-bit anti-aliased Chinese/ASCII glyph header for PS Vita OSD."""
+import argparse
 import pathlib
+import sys
 from PIL import Image, ImageDraw, ImageFont
 
-CJK_FONT_PATH = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
-LATIN_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+DEFAULT_CJK_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+DEFAULT_LATIN_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 OUT_HDR = pathlib.Path(__file__).resolve().parent.parent / "platform/vita/osd_font_zh.hpp"
 
 # Every character needed for Boot Splash, Chinese OSD Menu, Toast Badges, and FPS HUD
@@ -16,14 +18,16 @@ CHARS_STR = (
     "移动速度原版倍速流畅极速键冲刺开启关闭方框功能对话快进切换"
     "背景音乐音量效帧率显示退出确认取消返回选择调整提示按"
     "增加金钱当前万后可用满"
+    "即时存档自动续玩标题已保从跳过恢复至"
+    "大地图不遇敌"
 )
 
 CHARS = sorted(set(CHARS_STR), key=ord)
 
 
-def rasterize_font(size_px: int):
-    font_cjk = ImageFont.truetype(CJK_FONT_PATH, size_px)
-    font_lat = ImageFont.truetype(LATIN_FONT_PATH, max(12, size_px - 1))
+def rasterize_font(size_px: int, cjk_font_path: str, latin_font_path: str):
+    font_cjk = ImageFont.truetype(cjk_font_path, size_px)
+    font_lat = ImageFont.truetype(latin_font_path, max(12, size_px - 1))
     ascent, descent = font_cjk.getmetrics()
     line_h = ascent + descent
     glyphs = []
@@ -55,8 +59,8 @@ def rasterize_font(size_px: int):
     return line_h, ascent, glyphs, bytes(blob)
 
 
-def emit_font_table(f, prefix: str, size_px: int):
-    line_h, ascent, glyphs, blob = rasterize_font(size_px)
+def emit_font_table(f, prefix: str, size_px: int, cjk_font_path: str, latin_font_path: str):
+    line_h, ascent, glyphs, blob = rasterize_font(size_px, cjk_font_path, latin_font_path)
     f.write(f"static constexpr int {prefix}_LINE_H = {line_h};\n")
     f.write(f"static constexpr int {prefix}_ASCENT = {ascent};\n")
     f.write(f"static constexpr size_t {prefix}_COUNT = {len(glyphs)};\n")
@@ -73,8 +77,20 @@ def emit_font_table(f, prefix: str, size_px: int):
 
 
 def main():
-    OUT_HDR.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUT_HDR, "w", encoding="utf-8") as f:
+    ap = argparse.ArgumentParser(description="Generate compact 4-bit Chinese/ASCII OSD glyph atlas")
+    ap.add_argument("--cjk-font", default=DEFAULT_CJK_FONT, help="Path to CJK TrueType font")
+    ap.add_argument("--latin-font", default=DEFAULT_LATIN_FONT, help="Path to Latin TrueType font")
+    ap.add_argument("--output", default=str(OUT_HDR), help="Output header path")
+    args = ap.parse_args()
+
+    for label, fp in (("CJK", args.cjk_font), ("Latin", args.latin_font)):
+        if not pathlib.Path(fp).is_file():
+            sys.stderr.write(f"ERROR: {label} font not found: {fp} (override with --cjk-font / --latin-font)\n")
+            raise SystemExit(1)
+
+    out_hdr = pathlib.Path(args.output)
+    out_hdr.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_hdr, "w", encoding="utf-8") as f:
         f.write("#pragma once\n")
         f.write("// Auto-generated clean-room 4-bit anti-aliased Chinese/ASCII OSD glyph atlas\n")
         f.write("// Rasterized from Droid Sans Fallback (Apache-2.0) by recomp/tools/gen_osd_font.py\n")
@@ -90,10 +106,10 @@ def main():
         f.write("    uint8_t adv;\n")
         f.write("    uint32_t offset;\n")
         f.write("};\n\n")
-        emit_font_table(f, "kFont22", 22)
-        emit_font_table(f, "kFont16", 16)
+        emit_font_table(f, "kFont22", 22, args.cjk_font, args.latin_font)
+        emit_font_table(f, "kFont16", 16, args.cjk_font, args.latin_font)
         f.write("} // namespace orfd::osd_font\n")
-    print(f"Wrote {OUT_HDR} ({OUT_HDR.stat().st_size} bytes)")
+    print(f"Wrote {out_hdr} ({out_hdr.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

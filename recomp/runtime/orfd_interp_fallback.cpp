@@ -139,7 +139,7 @@ bool Machine::fallback_interpret(uint16_t cs, uint16_t ip) {
     };
 
     for (uint32_t step = 0; step < 500000u && !c.halt_module && !quit_requested; ++step) {
-        if ((step & 0xFFFu) == 0xFFFu) poll_yield();
+        if ((step & 0xFFFu) == 0xFFFu) poll_yield_at(c.cs, c.ip);
 
         int seg_ov = -1;
         int rep = 0; // 1=rep/repe, 2=repne

@@ -32,6 +32,7 @@ unsigned int _newlib_heap_size_user = 96 * 1024 * 1024;
 
 namespace orfd::recomp {
 extern int g_orfd_walk_speed_mode;
+extern bool g_orfd_overworld_no_encounter;
 namespace mod_opening { ModuleDescriptor descriptor(); }
 namespace mod_ortitle { ModuleDescriptor descriptor(); }
 namespace mod_ending  { ModuleDescriptor descriptor(); }
@@ -52,8 +53,13 @@ constexpr int kGameW   = 640;
 constexpr int kGameH   = 400;
 
 std::atomic<bool> g_power_resumed{false};
+std::atomic<bool> g_power_suspending{false};
 
 int power_resume_cb(int /*notifyId*/, int /*notifyCount*/, int powerInfo, void* /*common*/) {
+    if (powerInfo & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND |
+                     SCE_POWER_CB_LOW_BATTERY_SUSPEND | SCE_POWER_CB_LOW_BATTERY)) {
+        g_power_suspending.store(true);
+    }
     if (powerInfo & (SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_APP_RESUMING |
                      SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_SYSTEM_RESUMING)) {
         g_power_resumed.store(true);
@@ -415,6 +421,7 @@ int main() {
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir("ux0:data/orfd", 0777);
     sceIoMkdir("ux0:data/orfd/saves", 0777);
+    sceIoMkdir("ux0:data/orfd/states", 0777);
 
     std::FILE* log_file = std::fopen("ux0:data/orfd/recomp-vita.log", "ab");
     auto log_line = [&](const std::string& msg) {
@@ -470,16 +477,28 @@ int main() {
         };
 
         constexpr const char* kSettingsPath = "ux0:data/orfd/settings.cfg";
+        constexpr const char* kStateDir = "ux0:data/orfd/states";
         orfd::osd::OsdState osd{};
         const bool loaded_cfg = orfd::osd::load_osd_settings(kSettingsPath, osd);
         gpu.apply_filter(osd.linear_filter);
         orfd::recomp::g_orfd_walk_speed_mode = osd.walk_speed;
+        orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
         m->dash_assist_enabled = osd.dash_assist;
         m->audio.set_bgm_volume(osd.bgm_vol);
         m->audio.set_sfx_volume(osd.sfx_vol);
         if (loaded_cfg) {
             log_line("Loaded OSD settings from ux0:data/orfd/settings.cfg");
         }
+        bool boot_skip_auto_resume = false;
+        {
+            SceCtrlData boot_pad{};
+            if (sceCtrlPeekBufferPositive(0, &boot_pad, 1) > 0 &&
+                (boot_pad.buttons & SCE_CTRL_LTRIGGER) && (boot_pad.buttons & SCE_CTRL_RTRIGGER)) {
+                boot_skip_auto_resume = true;
+                log_line("L+R held at cold boot: skipping instant save auto-resume");
+            }
+        }
+        bool boot_restore_reenable = boot_skip_auto_resume;
         uint32_t prev_buttons = 0;
         uint32_t prev_stick_dir = 0;
         uint32_t last_ctrl_ts = 0;
@@ -513,8 +532,41 @@ int main() {
             }
         };
 
+        // Detect active Overworld free-roam (ORFIELD map_id == 0, FMAP active, outside Camp Menu/Dialogues/Cutscenes)
+        auto is_orfield_overworld_roam = [&]() -> bool {
+            if (!m->active_module || m->active_module->module_id != 0) return false;
+            const uint8_t* st = m->shared_state();
+            if (st[0x0BB0] != 0 || st[0x0BB1] != 0) return false;
+            if (m->mem_r16(0x2C06u, 0x0072u) != 1u) return false;
+            const uint16_t cs = m->cpu.cs;
+            if (cs == 0x1F05u || cs == 0x2AA3u) return true;
+            if (cs == 0x1000u || cs == 0x1299u || cs == 0x135Bu) {
+                uint16_t bp = m->cpu.bp();
+                for (int depth = 0; depth < 2 && bp != 0 && bp < 0xFFFAu; ++depth) {
+                    const uint16_t ret_cs = m->mem_r16(m->cpu.ss, static_cast<uint16_t>(bp + 4u));
+                    if (ret_cs == 0x1F05u || ret_cs == 0x2AA3u) return true;
+                    if (ret_cs == 0x142Au || ret_cs == 0x2196u || ret_cs == 0x1892u ||
+                        ret_cs == 0x1C8Bu || ret_cs == 0x1D46u) return false;
+                    const uint16_t next_bp = m->mem_r16(m->cpu.ss, bp);
+                    if (next_bp <= bp) break;
+                    bp = next_bp;
+                }
+            }
+            return false;
+        };
+
         m->host.poll_input = [&](uint16_t& held, bool& quit) {
             sceKernelCheckCallback();
+            if (boot_restore_reenable) {
+                boot_restore_reenable = false;
+                m->instant_save_enabled = osd.instant_save;
+            }
+            if (g_power_suspending.exchange(false)) {
+                if (osd.instant_save && m->can_capture_instant_save_now()) {
+                    log_line("Suspend/Low-battery event: requesting sync instant save");
+                    m->request_instant_save(true);
+                }
+            }
             if (g_power_resumed.exchange(false)) {
                 gpu.reset_clock();
                 m->reset_pacing_clock();
@@ -590,6 +642,9 @@ int main() {
                     const int mod = m->active_module ? m->active_module->module_id : -1;
                     osd.in_gameplay = (mod >= 0 && mod <= 3);
                     osd.current_gold = osd.in_gameplay ? read_game_gold() : 0u;
+                    if (osd.in_gameplay && osd.instant_save) {
+                        m->request_instant_save(false);
+                    }
                 }
                 m->clear_input_queue();
                 osd.dirty = true;
@@ -666,6 +721,23 @@ int main() {
                             settings_changed = true;
                             break;
                         case 8:
+                            osd.instant_save = !osd.instant_save;
+                            m->instant_save_enabled = osd.instant_save;
+                            if (osd.instant_save) {
+                                if (osd.in_gameplay) m->request_instant_save(false);
+                            } else {
+                                m->clear_instant_save_states();
+                            }
+                            m->play_wav_index(0x1Au);
+                            settings_changed = true;
+                            break;
+                        case 9:
+                            osd.no_encounter = !osd.no_encounter;
+                            orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
+                            m->play_wav_index(osd.no_encounter ? 0x1Au : 0x15u);
+                            settings_changed = true;
+                            break;
+                        case 10:
                             if (osd.in_gameplay) {
                                 if (dir != 0) {
                                     osd.gold_step_idx = (osd.gold_step_idx + (dir < 0 ? 3 : 1)) & 3;
@@ -680,13 +752,26 @@ int main() {
                                                               : (cur + add);
                                     write_game_gold(next);
                                     osd.current_gold = read_game_gold();
+                                    if (osd.instant_save) m->request_instant_save(false);
                                     m->play_wav_index(0x1Au);
                                 }
                             } else {
                                 m->play_wav_index(0x15u);
                             }
                             break;
-                        case 9:
+                        case 11:
+                            if (confirm && osd.in_gameplay) {
+                                osd.open = false;
+                                orfd::osd::save_osd_settings(kSettingsPath, osd);
+                                log_line("Return to title requested from Chinese OSD menu");
+                                m->play_wav_index(0x1Au);
+                                m->request_return_to_title();
+                                return;
+                            } else if (confirm) {
+                                m->play_wav_index(0x15u);
+                            }
+                            break;
+                        case 12:
                             if (confirm) {
                                 osd.open = false;
                                 orfd::osd::save_osd_settings(kSettingsPath, osd);
@@ -759,10 +844,23 @@ int main() {
             if ((edge & SCE_CTRL_TRIANGLE) && !(b & SCE_CTRL_LTRIGGER)) tap_edges |= kKeyEsc;
             if (edge & SCE_CTRL_RTRIGGER) tap_edges |= kKeyEnter;
 
-            // Square button optimized dual-mode behavior
+            // Square button behavior:
+            //   - On Overworld free-roam: quick-toggle Overworld No Random Encounters + Chinese toast
+            //   - Elsewhere: OSD-configured mode (Mode 0 = 15Hz Dialogue/Battle fast-forward, solid Z in SFIGHT/NEKORUN;
+            //                                     Mode 1 = One-tap 2X Walk Speed toggle)
             const int cur_mod = m->active_module ? m->active_module->module_id : -1;
             const bool is_action_minigame = (cur_mod == 2 || cur_mod == 3); // SFIGHT / NEKORUN
-            if (osd.square_mode == 1 && !is_action_minigame) {
+            if (is_orfield_overworld_roam()) {
+                if (edge & SCE_CTRL_SQUARE) {
+                    osd.no_encounter = !osd.no_encounter;
+                    orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
+                    osd.dirty = true;
+                    orfd::osd::save_osd_settings(kSettingsPath, osd);
+                    m->play_wav_index(osd.no_encounter ? 0x1Au : 0x15u);
+                    gpu.show_toast(std::string("大地图不遇敌: ") + (osd.no_encounter ? "开启" : "关闭"));
+                }
+                square_pulse_cnt = 0;
+            } else if (osd.square_mode == 1 && !is_action_minigame) {
                 if (edge & SCE_CTRL_SQUARE) {
                     osd.walk_speed = (osd.walk_speed == 0) ? 1 : 0;
                     orfd::recomp::g_orfd_walk_speed_mode = osd.walk_speed;
@@ -830,7 +928,23 @@ int main() {
             log_line("WARNING: Audio kernel thread failed to start; continuing muted");
         }
 
-        // Start at Title (module 6), matching APPARE.EXE
+        m->host.on_state_event = [&](const char* ev) {
+            if (!ev) return;
+            if (std::strcmp(ev, "restored") == 0) {
+                gpu.show_toast("已从即时存档续玩");
+            } else if (std::strcmp(ev, "fallback_title") == 0) {
+                gpu.show_toast("已回退至标题画面");
+            }
+        };
+
+        m->configure_instant_save(kStateDir, osd.instant_save && !boot_skip_auto_resume, 30);
+        if (boot_skip_auto_resume) {
+            gpu.show_toast("已跳过即时续玩");
+        } else if (osd.instant_save && m->has_valid_instant_save()) {
+            gpu.draw_boot_splash("正在恢复即时存档...");
+        }
+
+        // Start at Title (module 6), matching APPARE.EXE (or auto-resume latest Instant Save State)
         rc = m->run_game_loop(6);
         log_line("Main game loop returned rc=" + std::to_string(rc));
         orfd::osd::save_osd_settings(kSettingsPath, osd);

@@ -49,6 +49,8 @@ struct HostCallbacks {
     std::function<bool(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& weekday)> get_date;
     // Optional diagnostic log hook
     std::function<void(const std::string& msg)> log;
+    // Optional notification for instant save-state lifecycle ("saved", "restored", "fallback_title")
+    std::function<void(const char* event_tag)> on_state_event;
 };
 
 class Machine;
@@ -99,6 +101,12 @@ public:
     uint64_t virtual_tick_count = 0;
     uint64_t max_virtual_ticks = 0; // 0 = unlimited
     bool quit_requested = false;
+
+    // Instant Save State / Auto-Resume state (A/B power-loss-safe snapshots)
+    bool resume_from_snapshot = false;
+    bool instant_save_enabled = true;
+    bool return_to_title_requested = false;
+    std::string state_dir;
 
     // Active lifted module dispatch table (set while running a lifted module)
     const ModuleDescriptor* active_module = nullptr;
@@ -233,7 +241,23 @@ public:
         if (__builtin_expect(!force_tick && ++yield_budget < yield_interval, 1)) return;
         poll_yield_slow(force_tick);
     }
+    inline void poll_yield_at(uint16_t cs, uint16_t ip, bool force_tick = false) {
+        if (__builtin_expect(!force_tick && ++yield_budget < yield_interval, 1)) return;
+        poll_yield_slow_at(cs, ip, force_tick);
+    }
     void poll_yield_slow(bool force_tick);
+    void poll_yield_slow_at(uint16_t cs, uint16_t ip, bool force_tick);
+
+    // Emulator-grade full-machine Instant Save State API (A/B rotation + CRC32 + Boot-Loop Guard)
+    void configure_instant_save(const std::string& dir, bool enabled, uint32_t auto_interval_sec = 30);
+    void request_instant_save(bool sync_flush = false);
+    void request_return_to_title();
+    bool try_restore_latest_instant_save();
+    void clear_instant_save_states();
+    void flush_pending_instant_save();
+    bool can_capture_instant_save_now() const;
+    bool has_valid_instant_save() const;
+    uint64_t instant_save_count() const { return instant_save_count_; }
 
     // Indirect call/jmp dispatcher for lifted code
     void call_far_indirect(uint16_t target_cs, uint16_t target_ip, uint16_t ret_cs, uint16_t ret_ip);
@@ -310,9 +334,11 @@ private:
     void intf2_sfx();
     void int33_mouse();
 
-    void run_60hz_timer_and_input();
+    void run_60hz_timer_and_input(bool at_clean_boundary = false);
     void flush_present();
-    void fire_60hz_tick();
+    void fire_60hz_tick(bool at_clean_boundary = false);
+    bool capture_and_dispatch_snapshot(uint16_t resume_cs, uint16_t resume_ip, bool sync_flush);
+    uint32_t compute_module_fingerprint(const std::string& dat_filename);
     void reset_module_heap(uint16_t first_free_seg);
     uint16_t dos_alloc_paragraphs(uint16_t paragraphs, uint16_t& max_avail);
     bool dos_free_segment(uint16_t seg);
@@ -367,8 +393,21 @@ private:
     // SFX callback registered via INT F2h
     uint16_t sfx_cb_cs_ = 0;
     uint16_t sfx_cb_ip_ = 0;
+    int font_ems_handle_ = -1;
     int wav_ems_handle_ = -1;
     std::vector<uint8_t> wav_flat_copy_; // flat 967KB copy for direct AudioEngine SFX mixing
+
+    // Instant Save State runtime scheduling & boot-loop guard
+    uint64_t auto_save_interval_us_ = 30000000ull;
+    uint64_t last_autosave_us_ = 0;
+    uint64_t last_autosave_tick_ = 0;
+    uint64_t instant_save_count_ = 0;
+    uint32_t snapshot_seq_ = 0;
+    uint32_t active_module_fingerprint_ = 0;
+    uint32_t resume_guard_ticks_ = 0;
+    bool snapshot_pending_ = false;
+    bool snapshot_sync_ = false;
+    bool quit_after_snapshot_ = false;
 
     // Keyboard edge detection & read-aware quick-tap FIFO (zero dropped quick taps!)
     static constexpr int kTapFifoCap = 6;

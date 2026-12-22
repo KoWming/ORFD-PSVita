@@ -7,11 +7,13 @@ by recomp/runtime/orfd_audio.cpp with zero external codec dependencies.
 """
 
 import argparse
+import hashlib
 import os
 import re
+import shutil
 import struct
 import subprocess
-import tempfile
+import sys
 import zipfile
 
 STEP_TABLE = [
@@ -47,15 +49,13 @@ def parse_cue(cue_text: str, total_sectors: int):
 
 
 def encode_stereo_ima_c(pcm_bytes: bytes) -> bytes:
-    """Fast stereo IMA-ADPCM encoder using a tiny compiled C helper or Python fallback."""
-    # Compile a tiny local C encoder into $TMPDIR if gcc is available (500x faster than Python!)
+    """Fast stereo IMA-ADPCM encoder using a tiny source-hashed local C helper."""
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        raise RuntimeError("C compiler (gcc/cc) is required by pack_audio.py to encode IMA-ADPCM")
     tmpdir = os.environ.get("TMPDIR", ".work-data/tmp")
     os.makedirs(tmpdir, exist_ok=True)
-    enc_bin = os.path.join(tmpdir, "ima_enc_helper")
-    if not os.path.exists(enc_bin):
-        c_src = os.path.join(tmpdir, "ima_enc_helper.c")
-        with open(c_src, "w") as f:
-            f.write(r"""
+    helper_code = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,8 +103,15 @@ int main(void) {
     }
     return 0;
 }
-""")
-        subprocess.check_call(["gcc", "-O2", c_src, "-o", enc_bin])
+"""
+    tag = hashlib.sha256(helper_code.encode("utf-8")).hexdigest()[:12]
+    enc_bin = os.path.join(tmpdir, f"ima_enc_helper_{tag}")
+    if not os.path.exists(enc_bin):
+        c_src = os.path.join(tmpdir, f"ima_enc_helper_{tag}.c")
+        with open(c_src, "w", encoding="utf-8") as f:
+            f.write(helper_code)
+        subprocess.check_call([cc, "-O2", c_src, "-o", enc_bin])
+        os.remove(c_src)
     proc = subprocess.run([enc_bin], input=pcm_bytes, stdout=subprocess.PIPE, check=True)
     return proc.stdout
 
@@ -116,7 +123,15 @@ def main():
     ap.add_argument("--output", required=True, help="Output ORFD_BGM.ADP path (under .work-data/)")
     args = ap.parse_args()
 
+    if args.rate != 44100 and not shutil.which("ffmpeg"):
+        sys.stderr.write("ERROR: ffmpeg is required when resampling to != 44100 Hz\n")
+        raise SystemExit(1)
+
     with zipfile.ZipFile(args.zip) as z:
+        names = set(z.namelist())
+        if "ORFD.cue" not in names or "ORFD.bin" not in names:
+            sys.stderr.write(f"ERROR: {args.zip} must contain ORFD.cue and ORFD.bin\n")
+            raise SystemExit(1)
         cue_text = z.read("ORFD.cue").decode("latin1")
         bin_info = z.getinfo("ORFD.bin")
         total_sectors = bin_info.file_size // 2352
@@ -154,7 +169,9 @@ def main():
                 encoded_blobs.append((num, args.rate, 2, adp, frames))
                 print(f"  Track {num:02d}: {len(raw_pcm)/1024/1024:5.1f} MB -> {len(adp)/1024/1024:4.2f} MB ({frames} frames)")
 
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+    out_dir = os.path.dirname(args.output)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     header_size = 12 + len(encoded_blobs) * 24
     offset = header_size
     with open(args.output, "wb") as out:

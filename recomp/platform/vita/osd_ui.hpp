@@ -2,6 +2,7 @@
 // Clean-room Chinese OSD Menu, Toast Pill, FPS Badge, and Boot Splash RGBA8888 renderer.
 // Platform-independent (draws into any A8B8G8R8 pixel buffer, zero runtime font file I/O).
 #include "osd_font_zh.hpp"
+#include "osd_icons.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +14,7 @@ namespace orfd::osd {
 
 struct OsdState {
     bool open = false;
-    int cursor = 0;          // 0..9
+    int cursor = 0;          // 0..12
     int aspect_mode = 0;     // 0=16:10, 1=4:3, 2=Full, 3=1:1
     bool linear_filter = true;
     int walk_speed = 0;      // 0=Normal, 1=Fast 2x, 2=Turbo 60Hz
@@ -22,15 +23,17 @@ struct OsdState {
     int bgm_vol = 100;       // 0..100
     int sfx_vol = 100;       // 0..100
     bool show_fps = false;
+    bool instant_save = true;   // Default ON: auto-save state & cold-boot resume
+    bool no_encounter = false;  // Default OFF: suppress random encounters on Overworld (□ quick toggle)
     int gold_step_idx = 1;   // 0=+1000, 1=+10000, 2=+100000, 3=加满 999万
     uint32_t current_gold = 0;
     bool in_gameplay = false;
     bool dirty = true;
 };
 
-static constexpr int kOsdRows = 10;
+static constexpr int kOsdRows = 13;
 static constexpr int kOsdW = 580;
-static constexpr int kOsdH = 460;
+static constexpr int kOsdH = 516;
 static constexpr int kToastW = 280;
 static constexpr int kToastH = 38;
 static constexpr int kFpsW = 116;
@@ -82,6 +85,40 @@ inline float sd_round_box(float px, float py, float x0, float y0, float rw, floa
     const float oy = std::max(qy, 0.0f);
     return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
 }
+
+// Exact 2D Euclidean signed distance to a triangle (p0, p1, p2); negative inside, positive outside.
+inline float sd_triangle(float px, float py,
+                         float p0x, float p0y,
+                         float p1x, float p1y,
+                         float p2x, float p2y) {
+    const float e0x = p1x - p0x, e0y = p1y - p0y;
+    const float e1x = p2x - p1x, e1y = p2y - p1y;
+    const float e2x = p0x - p2x, e2y = p0y - p2y;
+
+    const float v0x = px - p0x, v0y = py - p0y;
+    const float v1x = px - p1x, v1y = py - p1y;
+    const float v2x = px - p2x, v2y = py - p2y;
+
+    const float t0 = std::clamp((v0x * e0x + v0y * e0y) / std::max(1e-6f, e0x * e0x + e0y * e0y), 0.0f, 1.0f);
+    const float t1 = std::clamp((v1x * e1x + v1y * e1y) / std::max(1e-6f, e1x * e1x + e1y * e1y), 0.0f, 1.0f);
+    const float t2 = std::clamp((v2x * e2x + v2y * e2y) / std::max(1e-6f, e2x * e2x + e2y * e2y), 0.0f, 1.0f);
+
+    const float pq0x = v0x - e0x * t0, pq0y = v0y - e0y * t0;
+    const float pq1x = v1x - e1x * t1, pq1y = v1y - e1y * t1;
+    const float pq2x = v2x - e2x * t2, pq2y = v2y - e2y * t2;
+
+    const float s = ((e0x * e2y - e0y * e2x) < 0.0f) ? -1.0f : 1.0f;
+
+    const float min_d_sq = std::min(pq0x * pq0x + pq0y * pq0y,
+                           std::min(pq1x * pq1x + pq1y * pq1y,
+                                    pq2x * pq2x + pq2y * pq2y));
+    const float min_c = std::min(s * (v0x * e0y - v0y * e0x),
+                        std::min(s * (v1x * e1y - v1y * e1x),
+                                 s * (v2x * e2y - v2y * e2x)));
+    return -std::sqrt(min_d_sq) * ((min_c >= 0.0f) ? 1.0f : -1.0f);
+}
+
+enum TriDir { kTriUp = 0, kTriDown = 1, kTriLeft = 2, kTriRight = 3 };
 
 struct Canvas {
     uint32_t* px = nullptr;
@@ -273,6 +310,110 @@ struct Canvas {
                 if (cov <= 0.0f) continue;
                 const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(a) + 0.5f);
                 if (eff_a > 0) row[x] = alpha_blend(row[x], r, g, b, eff_a);
+            }
+        }
+    }
+
+    // Blit pre-scaled RGBA8888 (A8B8G8R8) PS Vita button icon with smooth alpha blending
+    void draw_icon(int x0, int y0, const orfd::osd_icons::OsdIcon& icon, bool shadow = true) {
+        if (shadow) {
+            for (int row = 0; row < icon.h; ++row) {
+                const int dy = y0 + row + 1;
+                if (dy < 0 || dy >= h) continue;
+                uint32_t* dst = px + dy * stride_px;
+                const uint32_t* src = icon.pixels + row * icon.w;
+                for (int col = 0; col < icon.w; ++col) {
+                    const int dx = x0 + col + 1;
+                    if (dx < 0 || dx >= w) continue;
+                    const uint8_t sa = static_cast<uint8_t>((src[col] >> 24) & 0xFFu);
+                    if (sa == 0) continue;
+                    const uint8_t sha = static_cast<uint8_t>((static_cast<uint32_t>(sa) * 135u) / 255u);
+                    dst[dx] = alpha_blend(dst[dx], 4, 6, 14, sha);
+                }
+            }
+        }
+        for (int row = 0; row < icon.h; ++row) {
+            const int dy = y0 + row;
+            if (dy < 0 || dy >= h) continue;
+            uint32_t* dst = px + dy * stride_px;
+            const uint32_t* src = icon.pixels + row * icon.w;
+            for (int col = 0; col < icon.w; ++col) {
+                const int dx = x0 + col;
+                if (dx < 0 || dx >= w) continue;
+                const uint32_t sp = src[col];
+                const uint8_t sa = static_cast<uint8_t>((sp >> 24) & 0xFFu);
+                if (sa == 0) continue;
+                dst[dx] = alpha_blend(dst[dx],
+                                      static_cast<uint8_t>(sp & 0xFFu),
+                                      static_cast<uint8_t>((sp >> 8) & 0xFFu),
+                                      static_cast<uint8_t>((sp >> 16) & 0xFFu),
+                                      sa);
+            }
+        }
+    }
+
+    // Smooth-edged anti-aliased solid SDF rounded triangle (for Up/Down/Left/Right indicators)
+    void draw_smooth_triangle(float cx, float cy, TriDir dir, float half_w, float half_h,
+                              float corner_r, uint32_t fill_col, bool shadow = true) {
+        const float iw = std::max(0.8f, half_w - corner_r);
+        const float ih = std::max(0.8f, half_h - corner_r);
+        float p0x = cx, p0y = cy, p1x = cx, p1y = cy, p2x = cx, p2y = cy;
+        switch (dir) {
+            case kTriUp:
+                p0x = cx;      p0y = cy - ih;
+                p1x = cx - iw; p1y = cy + ih;
+                p2x = cx + iw; p2y = cy + ih;
+                break;
+            case kTriDown:
+                p0x = cx;      p0y = cy + ih;
+                p1x = cx + iw; p1y = cy - ih;
+                p2x = cx - iw; p2y = cy - ih;
+                break;
+            case kTriLeft:
+                p0x = cx - iw; p0y = cy;
+                p1x = cx + iw; p1y = cy + ih;
+                p2x = cx + iw; p2y = cy - ih;
+                break;
+            case kTriRight:
+                p0x = cx + iw; p0y = cy;
+                p1x = cx - iw; p1y = cy - ih;
+                p2x = cx - iw; p2y = cy + ih;
+                break;
+        }
+        const uint8_t fr = static_cast<uint8_t>(fill_col & 0xFFu);
+        const uint8_t fg = static_cast<uint8_t>((fill_col >> 8) & 0xFFu);
+        const uint8_t fb = static_cast<uint8_t>((fill_col >> 16) & 0xFFu);
+        const uint8_t fa = static_cast<uint8_t>((fill_col >> 24) & 0xFFu);
+        const int xa = std::max(0, static_cast<int>(std::floor(cx - half_w - 2.0f)));
+        const int xb = std::min(w, static_cast<int>(std::ceil(cx + half_w + 3.0f)));
+        const int ya = std::max(0, static_cast<int>(std::floor(cy - half_h - 2.0f)));
+        const int yb = std::min(h, static_cast<int>(std::ceil(cy + half_h + 3.0f)));
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = xa; x < xb; ++x) {
+                const float fx = static_cast<float>(x) + 0.5f;
+                if (shadow) {
+                    const float ds = sd_triangle(fx - 0.8f, fy - 1.0f, p0x, p0y, p1x, p1y, p2x, p2y) - corner_r;
+                    const float scov = std::clamp(0.55f - ds, 0.0f, 1.0f);
+                    if (scov > 0.0f) {
+                        row[x] = alpha_blend(row[x], 6, 8, 16, static_cast<uint8_t>(scov * 175.0f + 0.5f));
+                    }
+                }
+                const float d = sd_triangle(fx, fy, p0x, p0y, p1x, p1y, p2x, p2y) - corner_r;
+                const float cov = std::clamp(0.55f - d, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+                const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(fa) + 0.5f);
+                if (eff_a > 0) {
+                    // Subtle vertical specular gradient for a polished metallic/ivory feel
+                    const float ty = std::clamp((fy - (cy - half_h)) / std::max(1.0f, half_h * 2.0f), 0.0f, 1.0f);
+                    const int boost = static_cast<int>((1.0f - ty) * 14.0f - ty * 14.0f);
+                    row[x] = alpha_blend(row[x],
+                                         static_cast<uint8_t>(std::clamp(int(fr) + boost, 0, 255)),
+                                         static_cast<uint8_t>(std::clamp(int(fg) + boost, 0, 255)),
+                                         static_cast<uint8_t>(std::clamp(int(fb) + boost, 0, 255)),
+                                         eff_a);
+                }
             }
         }
     }
@@ -526,70 +667,87 @@ inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
     c.draw_japanese_frame(px, py, pw, ph, rad, 244, true, 22.0f, 5.5f);
 
     // Header band clipped strictly inside the rounded inner border (zero corner protrusion!)
-    c.fill_clipped_band(px, py, pw, ph, rad, 4.5f, 4, 57, rgba8(12, 20, 42, 118));
-    c.draw_gold_divider(24, kOsdW - 26, 56, true);
+    c.fill_clipped_band(px, py, pw, ph, rad, 4.5f, 4, 52, rgba8(12, 20, 42, 118));
+    c.draw_gold_divider(24, kOsdW - 26, 51, true);
 
-    // Header title with golden diamond emblem
-    c.draw_diamond(28.0f, 31.0f, 5.0f, rgba8(250, 214, 114, 255), rgba8(24, 16, 8, 240));
-    c.draw_text(42, 18, "天晴传 · 系统设置", rgba8(254, 234, 160), true);
+    // Header title with golden diamond emblem (all vertically centered at y = 28.5)
+    c.draw_diamond(28.0f, 28.5f, 5.0f, rgba8(250, 214, 114, 255), rgba8(24, 16, 8, 240));
+    c.draw_text(42, 13, "天晴传 · 系统设置", rgba8(254, 234, 160), true);
     const char* sub = "PS Vita 原生重编译";
-    c.draw_text(kOsdW - 32 - Canvas::measure_text(sub, false), 23, sub, rgba8(184, 204, 234), false);
+    c.draw_text(kOsdW - 32 - Canvas::measure_text(sub, false), 17, sub, rgba8(184, 204, 234), false);
 
     static const char* kRowTitles[kOsdRows] = {
         "画面比例",
         "画面滤镜",
         "移动速度",
-        "L 键冲刺",
+        "键冲刺",
         "方框键功能",
         "背景音乐音量",
         "游戏音效音量",
         "帧率显示 (FPS)",
+        "即时存档",
+        "大地图不遇敌",
         "增加金钱",
+        "返回标题画面",
         "退出游戏"
     };
 
-    const int row_y0 = 64;
-    const int row_h = 34;
+    const int row_y0 = 58;
+    const int row_h = 31;
 
     for (int i = 0; i < kOsdRows; ++i) {
         const int ry = row_y0 + i * row_h;
+        const float row_cy = static_cast<float>(ry) + 15.5f; // exact center of pill [ry+1, ry+30]
+        const int text22_y = ry;      // kFont22 CJK ink center = ry + 15.20
+        const int icon20_y = ry + 5;  // 20px icon center = ry + 15.00 (+shadow -> 15.5)
+        const int icon18_y = ry + 6;  // 18px icon center = ry + 15.00 (+shadow -> 15.5)
         const bool sel = (i == s.cursor);
 
         if (sel) {
-            if (i == 9) {
+            if (i == 12) {
                 // Japanese vermilion lacquer selection pill for "退出游戏"
                 c.fill_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
-                                       static_cast<float>(row_h - 3), 7.0f,
+                                       static_cast<float>(row_h - 2), 7.0f,
                                        158, 46, 54, 116, 30, 38, 236, false);
                 c.stroke_round_rect(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
-                                    static_cast<float>(row_h - 3), 7.0f, 0.0f, 1.2f, rgba8(248, 152, 140, 230));
-                c.draw_diamond(33.0f, static_cast<float>(ry + 16), 4.6f,
+                                    static_cast<float>(row_h - 2), 7.0f, 0.0f, 1.2f, rgba8(248, 152, 140, 230));
+                c.draw_diamond(33.0f, row_cy, 4.4f,
                                rgba8(255, 198, 152, 255), rgba8(46, 12, 14, 235));
             } else {
                 // Sky-indigo luminous selection pill (echoes Appare-den in-game battle/title highlight)
                 c.fill_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
-                                       static_cast<float>(row_h - 3), 7.0f,
+                                       static_cast<float>(row_h - 2), 7.0f,
                                        74, 124, 198, 46, 86, 152, 232, false);
                 c.stroke_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
-                                         static_cast<float>(row_h - 3), 7.0f, 0.0f, 1.2f,
+                                         static_cast<float>(row_h - 2), 7.0f, 0.0f, 1.2f,
                                          248, 214, 122, 198, 154, 68, 230);
-                c.draw_diamond(33.0f, static_cast<float>(ry + 16), 4.6f,
+                c.draw_diamond(33.0f, row_cy, 4.4f,
                                rgba8(255, 224, 126, 255), rgba8(26, 18, 8, 235));
             }
         } else if ((i & 1) == 1) {
             c.fill_round_rect(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
-                              static_cast<float>(row_h - 3), 6.0f, rgba8(255, 255, 255, 11));
+                              static_cast<float>(row_h - 2), 6.0f, rgba8(255, 255, 255, 11));
         }
 
         const uint32_t label_col = sel ? rgba8(255, 255, 255)
-                                       : ((i == 9) ? rgba8(244, 166, 160) : rgba8(220, 230, 246));
+                                       : ((i == 12) ? rgba8(244, 166, 160) : rgba8(220, 230, 246));
         const int lx = 46;
-        if (i == 8 && s.in_gameplay) {
+        if (i == 3) {
+            c.draw_icon(lx, icon18_y, orfd::osd_icons::kIconL24);
+            c.draw_text(lx + orfd::osd_icons::kIconL24.w + 6, text22_y, kRowTitles[i], label_col, true);
+        } else if (i == 4) {
+            c.draw_icon(lx + 2, icon20_y, orfd::osd_icons::kIconSquare20);
+            c.draw_text(lx + orfd::osd_icons::kIconL24.w + 6, text22_y, kRowTitles[i], label_col, true);
+        } else if (i == 9) {
+            c.draw_text(lx, text22_y, kRowTitles[i], label_col, true);
+            const int tw = Canvas::measure_text(kRowTitles[i], true);
+            c.draw_icon(lx + tw + 8, icon20_y, orfd::osd_icons::kIconSquare20);
+        } else if (i == 10 && s.in_gameplay) {
             char gtitle[64];
             std::snprintf(gtitle, sizeof(gtitle), "增加金钱 (当前: %u)", static_cast<unsigned>(s.current_gold));
-            c.draw_text(lx, ry + 4, gtitle, label_col, true);
+            c.draw_text(lx, text22_y, gtitle, label_col, true);
         } else {
-            c.draw_text(lx, ry + 4, kRowTitles[i], label_col, true);
+            c.draw_text(lx, text22_y, kRowTitles[i], label_col, true);
         }
 
         // Right-hand value or concentric rounded volume slider
@@ -598,7 +756,7 @@ inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
             const int vol = (i == 5) ? s.bgm_vol : s.sfx_vol;
             const float bar_w = 136.0f, bar_h = 10.0f;
             const float bx = static_cast<float>(val_right) - bar_w - 56.0f;
-            const float by = static_cast<float>(ry + 11);
+            const float by = row_cy - bar_h * 0.5f;
             c.fill_round_rect(bx, by, bar_w, bar_h, 5.0f, rgba8(13, 21, 40, 242));
             c.stroke_round_rect(bx, by, bar_w, bar_h, 5.0f, 0.0f, 1.0f,
                                 sel ? rgba8(236, 198, 108, 225) : rgba8(102, 134, 188, 200));
@@ -615,7 +773,7 @@ inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
             char pct[16];
             std::snprintf(pct, sizeof(pct), "%3d%%", vol);
             const uint32_t pcol = sel ? rgba8(255, 244, 184) : rgba8(198, 218, 246);
-            c.draw_text(val_right - Canvas::measure_text(pct, false), ry + 7, pct, pcol, false);
+            c.draw_text(val_right - Canvas::measure_text(pct, false), ry + 4, pct, pcol, false);
         } else {
             const char* val_str = "";
             uint32_t vcol = sel ? rgba8(255, 242, 162) : rgba8(154, 210, 254);
@@ -633,6 +791,14 @@ inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
                     vcol = s.show_fps ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
                     break;
                 case 8:
+                    val_str = s.instant_save ? "开启 (自动续玩)" : "关闭";
+                    vcol = s.instant_save ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
+                    break;
+                case 9:
+                    val_str = s.no_encounter ? "开启" : "关闭";
+                    vcol = s.no_encounter ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
+                    break;
+                case 10:
                     if (s.in_gameplay) {
                         val_str = gold_step_label_zh(s.gold_step_idx);
                         vcol = sel ? rgba8(255, 236, 128) : rgba8(246, 208, 108);
@@ -641,32 +807,119 @@ inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
                         vcol = rgba8(156, 168, 190);
                     }
                     break;
-                case 9:
-                    val_str = "按 × 确认退出";
-                    vcol = sel ? rgba8(255, 230, 224) : rgba8(228, 152, 146);
+                case 11:
+                    if (s.in_gameplay) {
+                        const uint32_t col = sel ? rgba8(255, 242, 162) : rgba8(196, 214, 244);
+                        const int w_pre = Canvas::measure_text("按", true);
+                        const int w_post = Canvas::measure_text("返回标题", true);
+                        const int total = w_pre + 5 + orfd::osd_icons::kIconCross20.w + 5 + w_post;
+                        int xcur = val_right - total;
+                        c.draw_text(xcur, text22_y, "按", col, true);
+                        xcur += w_pre + 5;
+                        c.draw_icon(xcur, icon20_y, orfd::osd_icons::kIconCross20);
+                        xcur += orfd::osd_icons::kIconCross20.w + 5;
+                        c.draw_text(xcur, text22_y, "返回标题", col, true);
+                        val_str = nullptr;
+                    } else {
+                        val_str = "进游戏后可用";
+                        vcol = rgba8(156, 168, 190);
+                    }
                     break;
+                case 12: {
+                    const uint32_t col = sel ? rgba8(255, 230, 224) : rgba8(228, 152, 146);
+                    const int w_pre = Canvas::measure_text("按", true);
+                    const int w_post = Canvas::measure_text("确认退出", true);
+                    const int total = w_pre + 5 + orfd::osd_icons::kIconCross20.w + 5 + w_post;
+                    int xcur = val_right - total;
+                    c.draw_text(xcur, text22_y, "按", col, true);
+                    xcur += w_pre + 5;
+                    c.draw_icon(xcur, icon20_y, orfd::osd_icons::kIconCross20);
+                    xcur += orfd::osd_icons::kIconCross20.w + 5;
+                    c.draw_text(xcur, text22_y, "确认退出", col, true);
+                    val_str = nullptr;
+                    break;
+                }
             }
-            const int tw = Canvas::measure_text(val_str, true);
-            const bool show_arrows = sel && (i != 9) && !(i == 8 && !s.in_gameplay);
-            if (show_arrows) {
-                const int lw = Canvas::measure_text("← ", false);
-                const int rw = Canvas::measure_text(" →", false);
-                const int vx = val_right - rw - tw;
-                c.draw_text(vx - lw, ry + 7, "← ", rgba8(248, 212, 114), false);
-                c.draw_text(vx, ry + 4, val_str, vcol, true);
-                c.draw_text(vx + tw, ry + 7, " →", rgba8(248, 212, 114), false);
-            } else {
-                c.draw_text(val_right - tw, ry + 4, val_str, vcol, true);
+            if (val_str != nullptr) {
+                const int tw = Canvas::measure_text(val_str, true);
+                const bool show_tris = sel && (i != 11) && (i != 12) && !(i == 10 && !s.in_gameplay);
+                if (show_tris) {
+                    constexpr float kTriHalfW = 4.2f;
+                    constexpr float kTriHalfH = 5.0f;
+                    constexpr float kTriPad = 8.0f;
+                    const float right_cx = static_cast<float>(val_right) - kTriHalfW;
+                    const int vx = static_cast<int>(std::round(right_cx - kTriHalfW - kTriPad)) - tw;
+                    const float left_cx = static_cast<float>(vx) - kTriPad - kTriHalfW;
+                    c.draw_smooth_triangle(left_cx, row_cy, kTriLeft, kTriHalfW, kTriHalfH, 1.0f,
+                                           rgba8(252, 220, 122));
+                    c.draw_text(vx, text22_y, val_str, vcol, true);
+                    c.draw_smooth_triangle(right_cx, row_cy, kTriRight, kTriHalfW, kTriHalfH, 1.0f,
+                                           rgba8(252, 220, 122));
+                } else {
+                    c.draw_text(val_right - tw, text22_y, val_str, vcol, true);
+                }
             }
         }
     }
 
-    // Footer control hints bar
-    const int fy = kOsdH - 48;
+    // Footer control hints bar: smooth SDF solid triangles (▲▼ / ◀▶) + native PS Vita button sprites
+    // Exact shared vertical optical centerline = fy + 18.0 (centered between gold divider & inner bottom border)
+    const int fy = kOsdH - 44;
     c.draw_gold_divider(24, kOsdW - 26, fy, false);
-    const char* footer = "↑↓ 选择   ←→ 调整   × 确认   ○ / START 返回";
-    const int fw = Canvas::measure_text(footer, false);
-    c.draw_text((kOsdW - 2 - fw) / 2, fy + 11, footer, rgba8(204, 218, 242), false);
+    {
+        const uint32_t ftxt = rgba8(212, 224, 246);
+        const uint32_t ftri = rgba8(248, 222, 138);
+        const int w_sel   = Canvas::measure_text("选择", false);
+        const int w_adj   = Canvas::measure_text("调整", false);
+        const int w_ok    = Canvas::measure_text("确认", false);
+        const int w_slash = Canvas::measure_text("/", false);
+        const int w_back  = Canvas::measure_text("返回", false);
+        // Group 1: [▲][▼] 选择   Group 2: [◀][▶] 调整   Group 3: [×] 确认   Group 4: [○] / [START] 返回
+        constexpr int kTriPairUD = 10 + 4 + 10;
+        constexpr int kTriPairLR = 9 + 4 + 9;
+        constexpr int kLblGap = 6;
+        constexpr int kGrpGap = 22;
+        const int g1 = kTriPairUD + kLblGap + w_sel;
+        const int g2 = kTriPairLR + kLblGap + w_adj;
+        const int g3 = orfd::osd_icons::kIconCross18.w + kLblGap + w_ok;
+        const int g4 = orfd::osd_icons::kIconCircle18.w + 5 + w_slash + 5 +
+                       orfd::osd_icons::kIconStart42.w + kLblGap + w_back;
+        const int total_w = g1 + kGrpGap + g2 + kGrpGap + g3 + kGrpGap + g4;
+        int fx = (kOsdW - 2 - total_w) / 2;
+        const float tri_cy = static_cast<float>(fy) + 18.0f; // center = fy + 18.0
+        const int txt_y    = fy + 7;                         // kFont16 CJK ink center = fy + 18.46
+        const int ico18_y  = fy + 9;                         // 18px icon center = fy + 18.00
+        const int ico19_y  = fy + 9;                         // 19px icon center = fy + 18.50
+
+        // ▲ ▼ 选择
+        c.draw_smooth_triangle(static_cast<float>(fx) + 5.0f, tri_cy, kTriUp,   4.8f, 4.1f, 0.95f, ftri);
+        c.draw_smooth_triangle(static_cast<float>(fx) + 19.0f, tri_cy, kTriDown, 4.8f, 4.1f, 0.95f, ftri);
+        fx += kTriPairUD + kLblGap;
+        c.draw_text(fx, txt_y, "选择", ftxt, false);
+        fx += w_sel + kGrpGap;
+
+        // ◀ ▶ 调整
+        c.draw_smooth_triangle(static_cast<float>(fx) + 4.5f, tri_cy, kTriLeft,  4.1f, 4.8f, 0.95f, ftri);
+        c.draw_smooth_triangle(static_cast<float>(fx) + 17.5f, tri_cy, kTriRight, 4.1f, 4.8f, 0.95f, ftri);
+        fx += kTriPairLR + kLblGap;
+        c.draw_text(fx, txt_y, "调整", ftxt, false);
+        fx += w_adj + kGrpGap;
+
+        // [×] 确认
+        c.draw_icon(fx, ico18_y, orfd::osd_icons::kIconCross18);
+        fx += orfd::osd_icons::kIconCross18.w + kLblGap;
+        c.draw_text(fx, txt_y, "确认", ftxt, false);
+        fx += w_ok + kGrpGap;
+
+        // [○] / [START] 返回
+        c.draw_icon(fx, ico18_y, orfd::osd_icons::kIconCircle18);
+        fx += orfd::osd_icons::kIconCircle18.w + 5;
+        c.draw_text(fx, txt_y, "/", ftxt, false);
+        fx += w_slash + 5;
+        c.draw_icon(fx, ico19_y, orfd::osd_icons::kIconStart42);
+        fx += orfd::osd_icons::kIconStart42.w + kLblGap;
+        c.draw_text(fx, txt_y, "返回", ftxt, false);
+    }
 }
 
 // Render matching Appare-den lacquer & gold-bracket cold-boot splash into kSplashW x kSplashH buffer
@@ -682,7 +935,7 @@ inline void render_boot_splash(uint32_t* buf, int stride_px, const char* subtitl
     const int tx = (kSplashW - tw) / 2;
     c.draw_diamond(static_cast<float>(tx - 16), 53.0f, 4.4f, rgba8(248, 214, 116), rgba8(24, 16, 8, 235));
     c.draw_diamond(static_cast<float>(tx + tw + 16), 53.0f, 4.4f, rgba8(248, 214, 116), rgba8(24, 16, 8, 235));
-    c.draw_text(tx, 41, title, rgba8(254, 234, 160), true);
+    c.draw_text(tx, 38, title, rgba8(254, 234, 160), true);
     c.draw_gold_divider(64, kSplashW - 64, 80, true);
     c.draw_text((kSplashW - Canvas::measure_text(subtitle, false)) / 2, 98, subtitle, rgba8(216, 228, 246), false);
 }
@@ -704,7 +957,7 @@ inline void render_toast_pill(uint32_t* buf, int stride_px, const char* msg) {
     c.draw_gold_corner_brackets(px, py, pw, ph, 8.0f, 11.0f, 3.6f);
     c.draw_diamond(px + 16.0f, py + ph * 0.5f, 4.0f,
                    rgba8(252, 218, 120, 255), rgba8(24, 16, 8, 235));
-    c.draw_text(static_cast<int>(px) + 27, 8, msg, rgba8(250, 244, 226), false);
+    c.draw_text(static_cast<int>(px) + 27, 7, msg, rgba8(250, 244, 226), false);
 }
 
 // Render pixel-aligned Japanese lacquer-gold FPS badge into kFpsW x kFpsH buffer
@@ -721,7 +974,7 @@ inline void render_fps_badge(uint32_t* buf, int stride_px, float fps) {
     char txt[32];
     std::snprintf(txt, sizeof(txt), "FPS %4.1f", fps);
     const int tw = Canvas::measure_text(txt, false);
-    c.draw_text(static_cast<int>(px + (pw - static_cast<float>(tw)) * 0.5f), 4, txt,
+    c.draw_text(static_cast<int>(px + (pw - static_cast<float>(tw)) * 0.5f), 2, txt,
                 rgba8(146, 248, 172), false);
 }
 
@@ -744,6 +997,8 @@ inline bool load_osd_settings(const char* path, OsdState& osd) {
         else if (std::strcmp(key, "bgm_vol") == 0)       { osd.bgm_vol       = std::clamp(val, 0, 100); any = true; }
         else if (std::strcmp(key, "sfx_vol") == 0)       { osd.sfx_vol       = std::clamp(val, 0, 100); any = true; }
         else if (std::strcmp(key, "show_fps") == 0)      { osd.show_fps      = (val != 0); any = true; }
+        else if (std::strcmp(key, "instant_save") == 0)  { osd.instant_save  = (val != 0); any = true; }
+        else if (std::strcmp(key, "no_encounter") == 0)  { osd.no_encounter  = (val != 0); any = true; }
         else if (std::strcmp(key, "gold_step_idx") == 0) { osd.gold_step_idx = std::clamp(val, 0, 3); any = true; }
     }
     std::fclose(f);
@@ -767,6 +1022,8 @@ inline bool save_osd_settings(const char* path, const OsdState& osd) {
         "bgm_vol=%d\n"
         "sfx_vol=%d\n"
         "show_fps=%d\n"
+        "instant_save=%d\n"
+        "no_encounter=%d\n"
         "gold_step_idx=%d\n",
         osd.aspect_mode & 3,
         osd.linear_filter ? 1 : 0,
@@ -776,6 +1033,8 @@ inline bool save_osd_settings(const char* path, const OsdState& osd) {
         std::clamp(osd.bgm_vol, 0, 100),
         std::clamp(osd.sfx_vol, 0, 100),
         osd.show_fps ? 1 : 0,
+        osd.instant_save ? 1 : 0,
+        osd.no_encounter ? 1 : 0,
         osd.gold_step_idx & 3);
     const bool ok = (n > 0) && (std::fflush(f) == 0);
     std::fclose(f);

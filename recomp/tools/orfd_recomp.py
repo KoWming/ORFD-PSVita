@@ -341,7 +341,7 @@ class Decoder:
             next_ip = (ip + (pos - boff0)) & 0xFFFF
             tgt = (next_ip + rel) & 0xFFFF
             inst.targets.append((cs, tgt))
-            y = "m.poll_yield();" if rel < 0 else ""
+            y = f"m.poll_yield_at(0x{cs:04x}u, 0x{tgt:04x}u);" if rel < 0 else ""
             stmt = f"if ({COND_FN[op - 0x70]}) {{ {y} goto L_{tgt:04x}; }}"
 
         # --- 7. ALU Group 1 (0x80..0x83) ---
@@ -571,7 +571,7 @@ class Decoder:
             tgt = (next_ip + rel) & 0xFFFF
             inst.targets.append((cs, tgt))
             cond = "c.cx() != 0" if op == 0xE2 else ("c.cx() != 0 && c.zf" if op == 0xE1 else "c.cx() != 0 && !c.zf")
-            y = "m.poll_yield();" if rel < 0 else ""
+            y = f"m.poll_yield_at(0x{cs:04x}u, 0x{tgt:04x}u);" if rel < 0 else ""
             stmt = f"{{ c.set_cx(uint16_t(c.cx() - 1)); if ({cond}) {{ {y} goto L_{tgt:04x}; }} }}"
         elif op == 0xE3:  # JCXZ
             rel = s8(r8())
@@ -595,7 +595,7 @@ class Decoder:
             tgt = (next_ip + rel) & 0xFFFF
             inst.targets.append((cs, tgt))
             inst.falls_through = False
-            y = "m.poll_yield();" if rel < 0 else ""
+            y = f"m.poll_yield_at(0x{cs:04x}u, 0x{tgt:04x}u);" if rel < 0 else ""
             stmt = f"{{ {y} goto L_{tgt:04x}; }}"
         elif op == 0xEA:  # JMP ptr16:16
             tip = r16()
@@ -609,7 +609,7 @@ class Decoder:
             tgt = (next_ip + rel) & 0xFFFF
             inst.targets.append((cs, tgt))
             inst.falls_through = False
-            y = "m.poll_yield();" if rel < 0 else ""
+            y = f"m.poll_yield_at(0x{cs:04x}u, 0x{tgt:04x}u);" if rel < 0 else ""
             stmt = f"{{ {y} goto L_{tgt:04x}; }}"
         elif op == 0xEC: stmt = "c.set_al(m.io_in8(c.dx()));"
         elif op == 0xED: stmt = "c.set_ax(m.io_in16(c.dx()));"
@@ -624,7 +624,9 @@ class Decoder:
         elif op == 0xFB: stmt = "c.iflag = true;"
         elif op == 0xFC: stmt = "c.df = false;"
         elif op == 0xFD: stmt = "c.df = true;"
-        elif op == 0xF4: stmt = "m.poll_yield(true);"
+        elif op == 0xF4:
+            next_ip = (ip + (pos - boff0)) & 0xFFFF
+            stmt = f"m.poll_yield_at(0x{cs:04x}u, 0x{next_ip:04x}u, true);"
 
         # --- 15. Group 3 (F6/F7: TEST, NOT, NEG, MUL, IMUL, DIV, IDIV) ---
         elif op in (0xF6, 0xF7):
@@ -712,7 +714,7 @@ class Decoder:
                 next_ip = (ip + (pos - boff0)) & 0xFFFF
                 tgt = (next_ip + rel) & 0xFFFF
                 inst.targets.append((cs, tgt))
-                y = "m.poll_yield();" if rel < 0 else ""
+                y = f"m.poll_yield_at(0x{cs:04x}u, 0x{tgt:04x}u);" if rel < 0 else ""
                 stmt = f"if ({COND_FN[op2 - 0x80]}) {{ {y} goto L_{tgt:04x}; }}"
             elif 0x90 <= op2 <= 0x9F:  # SETcc
                 mod, reg, rm, seg, ea, _ = decode_modrm()
@@ -1065,6 +1067,12 @@ def emit_cpp(module_name: str, mod_id: int, dat_filename: str, img: MzImage, ins
                 next_emitted = sub[idx + 1] if idx + 1 < len(sub) else None
                 if next_emitted != ins.next_ip:
                     chunk_entries[cid].add(ins.next_ip)
+            # Register every CALL return address (and HLT next_ip) as a native dispatch entry so
+            # stackless snapshot resume unwinds through compiled C++ at 100% native speed!
+            if ins.falls_through and ("run_call(" in ins.code or "poll_yield_at(" in ins.code):
+                rcid = ip_to_chunk.get((cs, ins.next_ip))
+                if rcid is not None:
+                    chunk_entries[rcid].add(ins.next_ip)
 
     chunk_fn_name = {cid: f"fn_{cid}_{cs:04x}_{sub[0]:04x}" for cid, cs, sub, _ in chunks}
     run_call_re = re.compile(
@@ -1102,13 +1110,19 @@ def emit_cpp(module_name: str, mod_id: int, dat_filename: str, img: MzImage, ins
                 return match.group(0)
             tcid = ip_to_chunk.get((tcs, tip))
             if tcid is not None and tip in chunk_entries[tcid]:
-                return f"run_call_direct(m, &{chunk_fn_name[tcid]}, 0x{tip:04x}u, 0x{ecs}u, 0x{eip}u)"
+                return f"run_call_direct(m, &{chunk_fn_name[tcid]}, 0x{tcs:04x}u, 0x{tip:04x}u, 0x{ecs}u, 0x{eip}u)"
             return match.group(0)
 
         orfield_fast_hooks = {
             (0x1278, 0x019d): "if (m.try_orfield_fast_ems_map_all()) return true;",
             (0x1278, 0x01d8): "if (m.try_orfield_fast_ems_map_one()) return true;",
             (0x1f05, 0x0282): "if (m.try_orfield_fast_load_fmap()) return true;",
+            (0x2170, 0x000b): (
+                "if (::orfd::recomp::g_orfd_overworld_no_encounter && "
+                "m.shared_state()[0x0BB0] == 0 && m.shared_state()[0x0BB1] == 0 && "
+                "m.mem_r16(c.ds, 0x0072u) == 1u) "
+                "{ c.set_ax(0u); uint16_t _rip=m.pop16(), _rcs=m.pop16(); c.cs=_rcs; c.ip=_rip; return true; }"
+            ),
         } if module_name.upper() == "ORFIELD" else {}
 
         for idx, ip in enumerate(sub):
@@ -1145,7 +1159,7 @@ def emit_cpp(module_name: str, mod_id: int, dat_filename: str, img: MzImage, ins
 
     # Helper macro/runtime header shared by main TU and optional -O2 hot segment TU
     run_call_src = """static inline bool run_call(Machine& m, uint16_t tcs, uint16_t tip, uint16_t ecs, uint16_t eip) {
-    m.poll_yield();
+    m.poll_yield_at(tcs, tip);
     uint16_t cs = tcs, ip = tip;
     for (;;) {
         m.cpu.dispatch_redirect = false;
@@ -1169,8 +1183,8 @@ def emit_cpp(module_name: str, mod_id: int, dat_filename: str, img: MzImage, ins
     }
 }
 
-static inline bool run_call_direct(Machine& m, bool (*fn)(Machine&, uint16_t), uint16_t tip, uint16_t ecs, uint16_t eip) {
-    m.poll_yield();
+static inline bool run_call_direct(Machine& m, bool (*fn)(Machine&, uint16_t), uint16_t tcs, uint16_t tip, uint16_t ecs, uint16_t eip) {
+    m.poll_yield_at(tcs, tip);
     m.cpu.dispatch_redirect = false;
     if (fn(m, tip)) {
         if (m.cpu.halt_module) return false;
@@ -1232,6 +1246,8 @@ static inline bool run_call_direct(Machine& m, bool (*fn)(Machine&, uint16_t), u
     f.write(f"// Discovered instructions: {len(insts)}, chunks: {len(chunks)}, entry points: {len(entries)}\n")
     f.write('#include "orfd_hal.hpp"\n')
     f.write("#include <cstdio>\n\n")
+    if module_name.upper() == "ORFIELD":
+        f.write("namespace orfd::recomp { extern bool g_orfd_overworld_no_encounter; }\n\n")
     f.write(f"namespace orfd::recomp::mod_{module_name.lower()} {{\n\n")
 
     disp_link = "" if split_hot else "static "
@@ -1279,13 +1295,20 @@ static inline bool run_call_direct(Machine& m, bool (*fn)(Machine&, uint16_t), u
 
     f.write(f"void entry(Machine& m) {{\n")
     f.write(f"    uint16_t cs = 0x{img.entry_cs:04x}u, ip = 0x{img.entry_ip:04x}u;\n")
+    f.write("    if (m.resume_from_snapshot) {\n")
+    f.write("        cs = m.cpu.cs;\n")
+    f.write("        ip = m.cpu.ip;\n")
+    f.write("        m.resume_from_snapshot = false;\n")
+    f.write("    }\n")
     f.write("    while (!m.cpu.halt_module && !m.quit_requested) {\n")
     f.write("        m.cpu.dispatch_redirect = false;\n")
     f.write("        bool ok = dispatch_entry(m, cs, ip);\n")
     f.write("        if (m.cpu.halt_module || m.quit_requested) break;\n")
     f.write("        if (m.cpu.dispatch_redirect) { cs = m.cpu.cs; ip = m.cpu.ip; continue; }\n")
     f.write("        if (!ok) break;\n")
-    f.write("        break;\n")
+    f.write("        if (m.cpu.cs == 0x0000u && m.cpu.ip == 0x0000u) break;\n")
+    f.write("        cs = m.cpu.cs;\n")
+    f.write("        ip = m.cpu.ip;\n")
     f.write("    }\n")
     f.write("}\n\n")
 

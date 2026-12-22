@@ -612,4 +612,70 @@ void render_vga_abgr32(const VgaDevice& vga, uint32_t* dst, int dst_stride_px,
     }
 }
 
+void VgaDevice::export_snapshot(Snapshot& out) const {
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(out.planes[p], planes_[p].data(), 65536u);
+    }
+    std::memcpy(out.latch, latch_, sizeof(out.latch));
+    out.seq_index = seq_index_;
+    out.map_mask = map_mask_;
+    out.gc_index = gc_index_;
+    out.set_reset = set_reset_;
+    out.enable_set_reset = enable_set_reset_;
+    out.color_compare = color_compare_;
+    out.data_rotate = data_rotate_;
+    out.read_map_select = read_map_select_;
+    out.gc_mode = gc_mode_;
+    out.color_dont_care = color_dont_care_;
+    out.bit_mask = bit_mask_;
+    out.crtc_index = crtc_index_;
+    std::memcpy(out.crtc_regs, crtc_regs_, sizeof(out.crtc_regs));
+    out.display_start = display_start_;
+    out.attr_flipflop = attr_flipflop_ ? 1u : 0u;
+    out.attr_index = attr_index_;
+    std::memcpy(out.attr_palette, attr_palette_, sizeof(out.attr_palette));
+    out.dac_write_index = dac_write_index_;
+    out.dac_write_comp = dac_write_comp_;
+    out.dac_read_index = dac_read_index_;
+    out.dac_read_comp = dac_read_comp_;
+    std::memcpy(out.dac, dac_, sizeof(out.dac));
+}
+
+void VgaDevice::import_snapshot(const Snapshot& in) {
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(planes_[p].data(), in.planes[p], 65536u);
+    }
+    std::memcpy(latch_, in.latch, sizeof(latch_));
+    seq_index_ = in.seq_index;
+    map_mask_ = in.map_mask;
+    gc_index_ = in.gc_index;
+    set_reset_ = in.set_reset;
+    enable_set_reset_ = in.enable_set_reset;
+    color_compare_ = in.color_compare;
+    data_rotate_ = in.data_rotate;
+    read_map_select_ = in.read_map_select;
+    gc_mode_ = in.gc_mode;
+    color_dont_care_ = in.color_dont_care;
+    bit_mask_ = in.bit_mask;
+    crtc_index_ = in.crtc_index;
+    std::memcpy(crtc_regs_, in.crtc_regs, sizeof(crtc_regs_));
+    display_start_ = in.display_start;
+    attr_flipflop_ = (in.attr_flipflop != 0);
+    attr_index_ = in.attr_index;
+    std::memcpy(attr_palette_, in.attr_palette, sizeof(attr_palette_));
+    dac_write_index_ = in.dac_write_index;
+    dac_write_comp_ = in.dac_write_comp;
+    dac_read_index_ = in.dac_read_index;
+    dac_read_comp_ = in.dac_read_comp;
+    std::memcpy(dac_, in.dac, sizeof(dac_));
+    pending_scroll_dx_ = 0;
+    pending_scroll_dy_ = 0;
+    pending_scroll_page_ = display_start_;
+    last_scroll_ = ScrollEvent{};
+    vram_dirty_ = true;
+    palette_dirty_ = true;
+    mark_all_rows_dirty();
+    ++g_orfd_vga_write_seq;
+}
+
 } // namespace orfd::recomp

@@ -75,6 +75,36 @@ public:
     uint64_t flip_count() const { return flip_count_; }
     uint64_t vsync_waits() const { return vsync_waits_; }
 
+    // Complete deterministic VGA state snapshot for Instant Save States
+    struct Snapshot {
+        uint8_t planes[4][65536];
+        uint8_t latch[4];
+        uint8_t seq_index;
+        uint8_t map_mask;
+        uint8_t gc_index;
+        uint8_t set_reset;
+        uint8_t enable_set_reset;
+        uint8_t color_compare;
+        uint8_t data_rotate;
+        uint8_t read_map_select;
+        uint8_t gc_mode;
+        uint8_t color_dont_care;
+        uint8_t bit_mask;
+        uint8_t crtc_index;
+        uint8_t crtc_regs[32];
+        uint16_t display_start;
+        uint8_t attr_flipflop;
+        uint8_t attr_index;
+        uint8_t attr_palette[16];
+        uint8_t dac_write_index;
+        uint8_t dac_write_comp;
+        uint8_t dac_read_index;
+        uint8_t dac_read_comp;
+        uint8_t dac[256][3];
+    };
+    void export_snapshot(Snapshot& out) const;
+    void import_snapshot(const Snapshot& in);
+
 private:
     std::array<std::array<uint8_t, 65536>, 4> planes_{};
     uint8_t latch_[4]{0, 0, 0, 0};
