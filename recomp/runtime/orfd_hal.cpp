@@ -1593,6 +1593,7 @@ int Machine::run_single_module(int module_id) {
         if (!load_mz_image(desc.dat_filename)) return -1;
     }
     // Reset VGA VBlank & pacing state machine on module entry
+    reset_smooth_scroll_state();
     vb_in_retrace_ = false;
     vb_saw_active_ = false;
     pace_last_present_us_ = 0;
@@ -1680,6 +1681,8 @@ int Machine::run_game_loop(int initial_module_id) {
 int g_orfd_walk_speed_mode = 0;
 // Optional QoL toggle (default OFF): suppresses random encounters ONLY while walking on ORFIELD Overworld (map_id == 0)
 bool g_orfd_overworld_no_encounter = false;
+// 60Hz Smooth-Scroll 3-layer sub-pixel camera interpolation (default ON)
+bool g_orfd_smooth_scroll_enabled = true;
 
 namespace {
 bool g_orfd_dash_forced = false;
@@ -1870,6 +1873,311 @@ void Machine::reset_pacing_clock() {
     pace_pending_present_ = false;
     pace_idle_yields_ = 0;
     pace_last_reg_sig_ = 0;
+    smooth_step_.active = false;
+}
+
+void Machine::reset_smooth_scroll_state() {
+    vga.end_write_mask();
+    vga.clear_pending_scroll();
+    page_layers_[0].valid = false;
+    page_layers_[0].has_fg = false;
+    page_layers_[1].valid = false;
+    page_layers_[1].has_fg = false;
+    smooth_step_ = OrfieldSmoothStep{};
+    smooth_last_flip_seq_ = vga.flip_count();
+    smooth_prev_cam_valid_ = false;
+    smooth_prev_cam_map_ = 0xFFFFu;
+    smooth_prev_hero_svalid_ = false;
+    smooth_prev_pal_valid_ = false;
+    ow_scroll_dx_ = 0;
+    ow_scroll_dy_ = 0;
+    ow_scroll_flips_left_ = 0;
+    sprite_cap_in_hero_ = false;
+    sprite_cap_in_fg_ = false;
+}
+
+void Machine::orfield_arm_overworld_scroll(int16_t dx, int16_t dy) {
+    if (!g_orfd_smooth_scroll_enabled) return;
+    ow_scroll_dx_ = dx;
+    ow_scroll_dy_ = dy;
+    ow_scroll_flips_left_ = 2u; // Overworld walks in 2 alternating 8px half-steps
+}
+
+void Machine::orfield_on_sprites_begin() {
+    if (!g_orfd_smooth_scroll_enabled) return;
+    vga.end_write_mask();
+    sprite_cap_in_hero_ = false;
+    sprite_cap_in_fg_ = false;
+    const uint16_t vseg = r16(&ram_ptr_[kOrfieldDgroupLin + 0x0022u]);
+    sprite_cap_page_ = (vseg == 0xA800u) ? 0x8000u : 0x0000u;
+}
+
+void Machine::orfield_on_sprite_draw_enter() {
+    if (!g_orfd_smooth_scroll_enabled) return;
+    // Stack at fn_115_1299_0b92 entry (before push bp): [sp+0]=ret_ip, [sp+2]=ret_cs, [sp+4]=sprite_idx
+    const uint16_t sprite_idx = mem_r16(cpu.ss, static_cast<uint16_t>(cpu.sp() + 4u));
+    const uint16_t hero_idx = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9E96u]);
+    if (sprite_idx != hero_idx) return;
+
+    const uint16_t vseg = r16(&ram_ptr_[kOrfieldDgroupLin + 0x0022u]);
+    sprite_cap_page_ = (vseg == 0xA800u) ? 0x8000u : 0x0000u;
+
+    if (hero_write_mask_.size() != 32000u) {
+        hero_write_mask_.assign(32000u, 0u);
+        fg_write_mask_.assign(32000u, 0u);
+        for (int p = 0; p < 4; ++p) hero_before_planes_[p].resize(32000u);
+    } else if (hero_mask_dirty_min_ <= hero_mask_dirty_max_ && hero_mask_dirty_max_ < 32000u) {
+        std::memset(hero_write_mask_.data() + hero_mask_dirty_min_, 0,
+                    static_cast<size_t>(hero_mask_dirty_max_ - hero_mask_dirty_min_) + 1u);
+    }
+    hero_mask_dirty_min_ = 0xFFFFu;
+    hero_mask_dirty_max_ = 0u;
+
+    // Save pure 4-plane background (+ behind-hero NPCs) on this draw page before hero overwrites it
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(hero_before_planes_[p].data(), vga.plane(p).data() + sprite_cap_page_, 32000u);
+    }
+    sprite_cap_in_hero_ = true;
+    vga.begin_write_mask(hero_write_mask_.data(), sprite_cap_page_);
+}
+
+void Machine::orfield_on_sprite_draw_exit() {
+    if (!sprite_cap_in_hero_) return;
+    sprite_cap_in_hero_ = false;
+    uint16_t min_off = 0xFFFFu, max_off = 0u;
+    vga.end_write_mask(&min_off, &max_off);
+    hero_mask_dirty_min_ = min_off;
+    hero_mask_dirty_max_ = max_off;
+
+    auto& layer = page_layers_[(sprite_cap_page_ >> 15) & 1u];
+    layer.valid = false;
+    layer.has_fg = false;
+    layer.page_base = sprite_cap_page_;
+
+    if (min_off > max_off || max_off >= 32000u) return;
+
+    int y0 = 400, y1 = -1, bx0 = 80, bx1 = -1;
+    const int row_a = static_cast<int>(min_off / 80u);
+    const int row_b = std::min(399, static_cast<int>(max_off / 80u));
+    for (int y = row_a; y <= row_b; ++y) {
+        const uint8_t* mrow = hero_write_mask_.data() + y * 80;
+        for (int bx = 0; bx < 80; ++bx) {
+            if (mrow[bx] != 0u) {
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+                if (bx < bx0) bx0 = bx;
+                if (bx > bx1) bx1 = bx;
+            }
+        }
+    }
+    if (y1 < y0 || bx1 < bx0) return;
+
+    const int hw = (bx1 - bx0 + 1) * 8;
+    const int hh = (y1 - y0 + 1);
+    if (hw <= 0 || hh <= 0 || hw > 128 || hh > 128) return;
+
+    layer.hx0 = static_cast<int16_t>(bx0 * 8);
+    layer.hy0 = static_cast<int16_t>(y0);
+    layer.hw = static_cast<int16_t>(hw);
+    layer.hh = static_cast<int16_t>(hh);
+    const size_t npix = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+    layer.hero_idx.resize(npix);
+    layer.hero_mask.resize(npix);
+    layer.under_hero_idx.resize(npix);
+
+    const uint8_t* vp0 = vga.plane(0).data() + sprite_cap_page_;
+    const uint8_t* vp1 = vga.plane(1).data() + sprite_cap_page_;
+    const uint8_t* vp2 = vga.plane(2).data() + sprite_cap_page_;
+    const uint8_t* vp3 = vga.plane(3).data() + sprite_cap_page_;
+    const uint8_t* bp0 = hero_before_planes_[0].data();
+    const uint8_t* bp1 = hero_before_planes_[1].data();
+    const uint8_t* bp2 = hero_before_planes_[2].data();
+    const uint8_t* bp3 = hero_before_planes_[3].data();
+
+    for (int ly = 0; ly < hh; ++ly) {
+        const int y = y0 + ly;
+        uint8_t* h_idx = layer.hero_idx.data() + static_cast<size_t>(ly) * hw;
+        uint8_t* h_msk = layer.hero_mask.data() + static_cast<size_t>(ly) * hw;
+        uint8_t* u_idx = layer.under_hero_idx.data() + static_cast<size_t>(ly) * hw;
+        for (int lbx = 0; lbx <= (bx1 - bx0); ++lbx) {
+            const int rel = y * 80 + (bx0 + lbx);
+            const uint8_t m = hero_write_mask_[rel];
+            const uint8_t a0 = vp0[rel], a1 = vp1[rel], a2 = vp2[rel], a3 = vp3[rel];
+            const uint8_t c0 = bp0[rel], c1 = bp1[rel], c2 = bp2[rel], c3 = bp3[rel];
+            for (int bit = 0; bit < 8; ++bit) {
+                const int sh = 7 - bit;
+                const int lx = lbx * 8 + bit;
+                h_msk[lx] = static_cast<uint8_t>((m >> sh) & 1u);
+                h_idx[lx] = static_cast<uint8_t>(
+                    ((a0 >> sh) & 1u) | (((a1 >> sh) & 1u) << 1) |
+                    (((a2 >> sh) & 1u) << 2) | (((a3 >> sh) & 1u) << 3));
+                u_idx[lx] = static_cast<uint8_t>(
+                    ((c0 >> sh) & 1u) | (((c1 >> sh) & 1u) << 1) |
+                    (((c2 >> sh) & 1u) << 2) | (((c3 >> sh) & 1u) << 3));
+            }
+        }
+    }
+    layer.valid = true;
+    layer.capture_seq = ++sprite_capture_seq_;
+
+    // Track any subsequent draws (in-front NPCs, roofs 135b:0071, town overlays 15b5:1c3d)
+    if (fg_mask_dirty_min_ <= fg_mask_dirty_max_ && fg_mask_dirty_max_ < 32000u) {
+        std::memset(fg_write_mask_.data() + fg_mask_dirty_min_, 0,
+                    static_cast<size_t>(fg_mask_dirty_max_ - fg_mask_dirty_min_) + 1u);
+    }
+    fg_mask_dirty_min_ = 0xFFFFu;
+    fg_mask_dirty_max_ = 0u;
+    sprite_cap_in_fg_ = true;
+    vga.begin_write_mask(fg_write_mask_.data(), sprite_cap_page_);
+}
+
+void Machine::orfield_on_fg_npcs_end() {
+    if (!sprite_cap_in_fg_) return;
+    // Stop VGA write-mask right before fn_117_135b_0071 / fn_166_15b5_1c3d so fn_42_1000_15fd's
+    // software RMW never pollutes fg_write_mask_ with transparent hero pixels!
+    // Exact 0x0400 occluder tile masks across the full +-24px stride box are OR'd in orfield_on_sprites_end().
+    uint16_t min_off = 0xFFFFu, max_off = 0u;
+    vga.end_write_mask(&min_off, &max_off);
+    fg_mask_dirty_min_ = min_off;
+    fg_mask_dirty_max_ = max_off;
+}
+
+void Machine::orfield_on_sprites_end() {
+    if (!sprite_cap_in_fg_) return;
+    sprite_cap_in_fg_ = false;
+    vga.end_write_mask();
+
+    auto& layer = page_layers_[(sprite_cap_page_ >> 15) & 1u];
+    layer.has_fg = false;
+    if (!layer.valid) return;
+
+    // Extract foreground overlay pixels (in-front NPCs + ALL 0x0400 map occluders with exact 1-bit masks)
+    // across a +/-24px padded box around hero so both entering & leaving roofs/walls/fences/trees
+    // stay 100% in front of the hero during Camera-Pan AND Edge/Indoor Hero-Glide!
+    const int pad_bx = (layer.hw <= 104) ? 3 : 2;
+    const int pad_y  = (layer.hh <= 104) ? 24 : 16;
+    const int fbx0 = std::max(0, static_cast<int>(layer.hx0 / 8) - pad_bx);
+    const int fbx1 = std::min(79, static_cast<int>((layer.hx0 + layer.hw) / 8) + pad_bx - 1);
+    const int fy0 = std::max(0, static_cast<int>(layer.hy0) - pad_y);
+    const int fy1 = std::min(399, static_cast<int>(layer.hy0 + layer.hh) + pad_y - 1);
+
+    // Town / Dungeon / Indoor maps (map_id != 0, matching fn_111_1299_07c4 @ 0x08bb):
+    // OR exact 1-bit opaque masks (ds:0x0042) for EVERY 0x0400 map occluder tile inside the padded box
+    // (fixes both missed adjacent non-dirty occluders AND transparent-pixel hero-ghost pollution!)
+    if (r16(shared_state() + 0x0BB0u) != 0u) {
+        const uint16_t map_seg  = r16(&ram_ptr_[kOrfieldDgroupLin + 0x003Eu]);
+        const uint16_t mask_seg = r16(&ram_ptr_[kOrfieldDgroupLin + 0x0042u]);
+        const uint16_t anim_off = r16(&ram_ptr_[kOrfieldDgroupLin + 0x0056u]);
+        const uint16_t hero_tx  = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F18u]);
+        const uint16_t hero_ty  = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F16u]);
+        const uint16_t map_w    = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F1Cu]);
+        const uint16_t map_h    = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F1Au]);
+        if (map_seg != 0u && mask_seg != 0u && map_w > 0u && map_h > 0u) {
+            int cam_x = 0;
+            if (hero_tx <= 0x13u || map_w <= 0x28u) {
+                cam_x = 0;
+            } else if (hero_tx > static_cast<uint16_t>(map_w - 0x15u)) {
+                cam_x = static_cast<int>(map_w - 0x28u);
+            } else {
+                cam_x = static_cast<int>(hero_tx) - 0x13;
+            }
+            int cam_y = 0;
+            if (hero_ty <= 0x0Du || map_h <= 0x19u) {
+                cam_y = 0;
+            } else if (hero_ty > static_cast<uint16_t>(map_h - 0x0Cu)) {
+                cam_y = static_cast<int>(map_h - 0x19u);
+            } else {
+                cam_y = static_cast<int>(hero_ty) - 0x0D;
+            }
+            if (cam_y < 0) cam_y = 0;
+
+            const int tx0 = fbx0 >> 1;
+            const int tx1 = std::min(39, fbx1 >> 1);
+            const int ty0 = fy0 >> 4;
+            const int ty1 = std::min(24, fy1 >> 4);
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                const int my = cam_y + ty;
+                if (my < 0 || my >= static_cast<int>(map_h)) continue;
+                for (int tx = tx0; tx <= tx1; ++tx) {
+                    const int mx = cam_x + tx;
+                    if (mx < 0 || mx >= static_cast<int>(map_w)) continue;
+                    const uint32_t map_off = static_cast<uint32_t>(my * static_cast<int>(map_w) + mx) * 2u;
+                    if (map_off + 2u > 0x10000u) continue;
+                    const uint16_t tw = mem_r16(map_seg, static_cast<uint16_t>(map_off));
+                    if ((tw & 0x0400u) == 0u) continue;
+
+                    const uint16_t tile_idx = static_cast<uint16_t>((tw & 0x03FFu) + ((tw & 0x2000u) ? anim_off : 0u));
+                    const uint16_t mask_off = static_cast<uint16_t>(tile_idx << 5);
+                    for (int r = 0; r < 16; ++r) {
+                        const int y = (ty << 4) + r;
+                        if (y < fy0 || y > fy1) continue;
+                        // ds:0x0042 bit == 1 is transparent, bit == 0 is opaque foreground occluder!
+                        const uint8_t opq0 = static_cast<uint8_t>(~mem_r8(mask_seg, static_cast<uint16_t>(mask_off + r * 2)));
+                        const uint8_t opq1 = static_cast<uint8_t>(~mem_r8(mask_seg, static_cast<uint16_t>(mask_off + r * 2 + 1)));
+                        if (opq0 != 0u) {
+                            const uint16_t rel = static_cast<uint16_t>(y * 80 + tx * 2);
+                            fg_write_mask_[rel] |= opq0;
+                            if (rel < fg_mask_dirty_min_) fg_mask_dirty_min_ = rel;
+                            if (rel > fg_mask_dirty_max_) fg_mask_dirty_max_ = rel;
+                        }
+                        if (opq1 != 0u) {
+                            const uint16_t rel = static_cast<uint16_t>(y * 80 + tx * 2 + 1);
+                            fg_write_mask_[rel] |= opq1;
+                            if (rel < fg_mask_dirty_min_) fg_mask_dirty_min_ = rel;
+                            if (rel > fg_mask_dirty_max_) fg_mask_dirty_max_ = rel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (fg_mask_dirty_min_ > fg_mask_dirty_max_ || fg_mask_dirty_max_ >= 32000u) return;
+
+    bool any_fg = false;
+    for (int y = fy0; y <= fy1 && !any_fg; ++y) {
+        const uint8_t* mrow = fg_write_mask_.data() + y * 80;
+        for (int bx = fbx0; bx <= fbx1; ++bx) {
+            if (mrow[bx] != 0u) { any_fg = true; break; }
+        }
+    }
+    if (!any_fg) return;
+
+    const int fw = (fbx1 - fbx0 + 1) * 8;
+    const int fh = (fy1 - fy0 + 1);
+    if (fw <= 0 || fh <= 0 || fw > 158 || fh > 158) return;
+
+    layer.fx0 = static_cast<int16_t>(fbx0 * 8);
+    layer.fy0 = static_cast<int16_t>(fy0);
+    layer.fw = static_cast<int16_t>(fw);
+    layer.fh = static_cast<int16_t>(fh);
+    const size_t npix = static_cast<size_t>(fw) * static_cast<size_t>(fh);
+    layer.fg_idx.resize(npix);
+    layer.fg_mask.resize(npix);
+
+    const uint8_t* vp0 = vga.plane(0).data() + sprite_cap_page_;
+    const uint8_t* vp1 = vga.plane(1).data() + sprite_cap_page_;
+    const uint8_t* vp2 = vga.plane(2).data() + sprite_cap_page_;
+    const uint8_t* vp3 = vga.plane(3).data() + sprite_cap_page_;
+    for (int ly = 0; ly < fh; ++ly) {
+        const int y = fy0 + ly;
+        uint8_t* f_idx = layer.fg_idx.data() + static_cast<size_t>(ly) * fw;
+        uint8_t* f_msk = layer.fg_mask.data() + static_cast<size_t>(ly) * fw;
+        for (int lbx = 0; lbx <= (fbx1 - fbx0); ++lbx) {
+            const int rel = y * 80 + (fbx0 + lbx);
+            const uint8_t m = fg_write_mask_[rel];
+            const uint8_t a0 = vp0[rel], a1 = vp1[rel], a2 = vp2[rel], a3 = vp3[rel];
+            for (int bit = 0; bit < 8; ++bit) {
+                const int sh = 7 - bit;
+                const int lx = lbx * 8 + bit;
+                f_msk[lx] = static_cast<uint8_t>((m >> sh) & 1u);
+                f_idx[lx] = static_cast<uint8_t>(
+                    ((a0 >> sh) & 1u) | (((a1 >> sh) & 1u) << 1) |
+                    (((a2 >> sh) & 1u) << 2) | (((a3 >> sh) & 1u) << 3));
+            }
+        }
+    }
+    layer.has_fg = true;
 }
 
 void Machine::play_wav_index(uint16_t index) {
@@ -2259,6 +2567,198 @@ void Machine::run_60hz_timer_and_input(bool at_clean_boundary) {
 }
 
 void Machine::flush_present() {
+    if (g_orfd_smooth_scroll_enabled && active_module && active_module->module_id == 0) {
+        const uint64_t fseq = vga.flip_count();
+        const uint16_t map_id = r16(shared_state() + 0x0BB0u);
+        const uint16_t hero_tx = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F18u]);
+        const uint16_t hero_ty = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F16u]);
+        const uint16_t map_w   = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F1Cu]);
+        const uint16_t map_h   = r16(&ram_ptr_[kOrfieldDgroupLin + 0x9F1Au]);
+
+        // Exact ORFIELD clamped camera origin (1:1 with fn_116_135b_0007 & fn_303_1f05_0006):
+        // Returns constant cam_x/cam_y whenever hero is in a non-panning map edge zone or small indoor map!
+        int cam_x_i = 0;
+        if (hero_tx <= 0x13u || map_w <= 0x28u) {
+            cam_x_i = 0;
+        } else if (hero_tx > static_cast<uint16_t>(map_w - 0x15u)) {
+            cam_x_i = static_cast<int>(map_w - 0x28u);
+        } else {
+            cam_x_i = static_cast<int>(hero_tx) - 0x13;
+        }
+        int cam_y_i = 0;
+        if (hero_ty <= 0x0Du || map_h <= 0x19u) {
+            cam_y_i = 0;
+        } else if (hero_ty > static_cast<uint16_t>(map_h - 0x0Cu)) {
+            cam_y_i = static_cast<int>(map_h - 0x19u);
+        } else {
+            cam_y_i = static_cast<int>(hero_ty) - 0x0D;
+        }
+        if (cam_y_i < 0) cam_y_i = 0;
+        const int16_t cam_x = static_cast<int16_t>(cam_x_i);
+        const int16_t cam_y = static_cast<int16_t>(cam_y_i);
+
+        // Distinguish real full-screen palette fades/switches (>=4 entries changed)
+        // from 1-3 entry animated water/torch palette cycling in Town!
+        bool pal_transition = false;
+        if (vga.palette_dirty() || !smooth_prev_pal_valid_) {
+            int changed = 0;
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t r = vga.dac_r(static_cast<uint8_t>(i));
+                const uint8_t g = vga.dac_g(static_cast<uint8_t>(i));
+                const uint8_t b = vga.dac_b(static_cast<uint8_t>(i));
+                if (smooth_prev_pal_valid_ &&
+                    (r != smooth_prev_pal_[i][0] || g != smooth_prev_pal_[i][1] || b != smooth_prev_pal_[i][2])) {
+                    ++changed;
+                }
+                smooth_prev_pal_[i][0] = r;
+                smooth_prev_pal_[i][1] = g;
+                smooth_prev_pal_[i][2] = b;
+            }
+            if (smooth_prev_pal_valid_ && changed >= 4) {
+                pal_transition = true;
+            }
+            smooth_prev_pal_valid_ = true;
+        }
+
+        if (pal_transition || (smooth_step_.active && smooth_step_.map_id != map_id)) {
+            smooth_step_.active = false;
+            ow_scroll_flips_left_ = 0;
+        }
+        if (fseq != smooth_last_flip_seq_) {
+            smooth_last_flip_seq_ = fseq;
+            const auto& cur_ly = page_layers_[(vga.display_start() >> 15) & 1u];
+            // True camera-panning steps ALWAYS keep the hero sprite locked at the same screen coordinate
+            // (within +/-4px walk-bob); edge-clamped steps move the hero by +/-16px on screen!
+            bool hero_screen_locked = false;
+            if (cur_ly.valid && smooth_prev_hero_svalid_ && smooth_prev_cam_map_ == map_id) {
+                const int dhx = static_cast<int>(cur_ly.hx0) - static_cast<int>(smooth_prev_hero_sx_);
+                const int dhy = static_cast<int>(cur_ly.hy0) - static_cast<int>(smooth_prev_hero_sy_);
+                hero_screen_locked = (dhx >= -4 && dhx <= 4 && dhy >= -4 && dhy <= 4);
+            }
+
+            const bool turbo = (r16(&ram_ptr_[kOrfieldDgroupLin + 0x005Cu]) == 1u);
+            if (ow_scroll_flips_left_ > 0u && map_id == 0u && !pal_transition && hero_screen_locked) {
+                --ow_scroll_flips_left_;
+                smooth_step_.active = true;
+                smooth_step_.hero_only = false;
+                smooth_step_.dx = ow_scroll_dx_;
+                smooth_step_.dy = ow_scroll_dy_;
+                smooth_step_.step_frames = turbo ? 1u : static_cast<uint8_t>(g_orfd_walk_speed_mode == 1 ? 2u : 4u);
+                smooth_step_.flip_seq = fseq;
+                smooth_step_.map_id = map_id;
+            } else {
+                if (ow_scroll_flips_left_ > 0u && (map_id != 0u || !hero_screen_locked)) {
+                    ow_scroll_flips_left_ = 0u;
+                }
+                const auto& ls = vga.last_scroll();
+                // 1) Camera-panning step (Town center):
+                //    Clamped camera origin (fn_116_135b_0007) moved by +/-1 tile, hero stayed screen-locked,
+                //    and VGA scroll blit matches exact (dcx*16, dcy*16) on this flip.
+                const int dcx = (smooth_prev_cam_valid_ && smooth_prev_cam_map_ == map_id)
+                                    ? (static_cast<int>(cam_x) - static_cast<int>(smooth_prev_cam_x_))
+                                    : 0;
+                const int dcy = (smooth_prev_cam_valid_ && smooth_prev_cam_map_ == map_id)
+                                    ? (static_cast<int>(cam_y) - static_cast<int>(smooth_prev_cam_y_))
+                                    : 0;
+                const int adcx = dcx < 0 ? -dcx : dcx;
+                const int adcy = dcy < 0 ? -dcy : dcy;
+                const bool exact_town_step = (map_id != 0u) && !pal_transition &&
+                                             hero_screen_locked &&
+                                             (adcx + adcy == 1) &&
+                                             (ls.flip_seq == fseq) &&
+                                             (ls.dx == dcx * 16) && (ls.dy == dcy * 16);
+
+                // 2) Edge-clamped / Indoor Hero-Glide step (fn_158..161):
+                //    Camera is locked (dcx==0 && dcy==0), hero world tile moved by exact +/-1,
+                //    and hero sprite moved on screen by exact (dhtx*16, dhty*16) (+/-4px walk-bob)!
+                //    Keeps continuous 60Hz sub-pixel velocity across Center <-> Edge <-> Indoor zones!
+                const int dhtx = (smooth_prev_cam_valid_ && smooth_prev_cam_map_ == map_id)
+                                     ? static_cast<int>(static_cast<int16_t>(hero_tx - smooth_prev_hero_tx_))
+                                     : 0;
+                const int dhty = (smooth_prev_cam_valid_ && smooth_prev_cam_map_ == map_id)
+                                     ? static_cast<int>(static_cast<int16_t>(hero_ty - smooth_prev_hero_ty_))
+                                     : 0;
+                const int adhtx = dhtx < 0 ? -dhtx : dhtx;
+                const int adhty = dhty < 0 ? -dhty : dhty;
+                bool exact_edge_hero_step = false;
+                if (!exact_town_step && !pal_transition &&
+                    cur_ly.valid && smooth_prev_hero_svalid_ && smooth_prev_cam_map_ == map_id &&
+                    dcx == 0 && dcy == 0 && (adhtx + adhty == 1)) {
+                    const int sdhx = static_cast<int>(cur_ly.hx0) - static_cast<int>(smooth_prev_hero_sx_);
+                    const int sdhy = static_cast<int>(cur_ly.hy0) - static_cast<int>(smooth_prev_hero_sy_);
+                    const int err_x = sdhx - dhtx * 16;
+                    const int err_y = sdhy - dhty * 16;
+                    if (err_x >= -4 && err_x <= 4 && err_y >= -4 && err_y <= 4) {
+                        exact_edge_hero_step = true;
+                    }
+                }
+
+                if (exact_town_step) {
+                    smooth_step_.active = true;
+                    smooth_step_.hero_only = false;
+                    smooth_step_.dx = ls.dx;
+                    smooth_step_.dy = ls.dy;
+                    smooth_step_.step_frames = turbo ? 1u : static_cast<uint8_t>(g_orfd_walk_speed_mode == 1 ? 3u : 5u);
+                    smooth_step_.flip_seq = fseq;
+                    smooth_step_.map_id = map_id;
+                } else if (exact_edge_hero_step) {
+                    smooth_step_.active = true;
+                    smooth_step_.hero_only = true;
+                    smooth_step_.dx = static_cast<int16_t>(dhtx * 16);
+                    smooth_step_.dy = static_cast<int16_t>(dhty * 16);
+                    smooth_step_.step_frames = turbo ? 1u : static_cast<uint8_t>(g_orfd_walk_speed_mode == 1 ? 3u : 5u);
+                    smooth_step_.flip_seq = fseq;
+                    smooth_step_.map_id = map_id;
+                } else {
+                    smooth_step_.active = false;
+                    smooth_step_.hero_only = false;
+                    smooth_step_.dx = 0;
+                    smooth_step_.dy = 0;
+                    smooth_step_.step_frames = 1u;
+                    smooth_step_.flip_seq = fseq;
+                    smooth_step_.map_id = map_id;
+                }
+            }
+            smooth_prev_cam_x_ = cam_x;
+            smooth_prev_cam_y_ = cam_y;
+            smooth_prev_hero_tx_ = hero_tx;
+            smooth_prev_hero_ty_ = hero_ty;
+            smooth_prev_cam_map_ = map_id;
+            smooth_prev_cam_valid_ = true;
+            if (cur_ly.valid) {
+                smooth_prev_hero_sx_ = cur_ly.hx0;
+                smooth_prev_hero_sy_ = cur_ly.hy0;
+                smooth_prev_hero_svalid_ = true;
+            } else {
+                smooth_prev_hero_svalid_ = false;
+            }
+        } else {
+            if (!smooth_prev_cam_valid_ || smooth_prev_cam_map_ != map_id) {
+                smooth_prev_cam_x_ = cam_x;
+                smooth_prev_cam_y_ = cam_y;
+                smooth_prev_hero_tx_ = hero_tx;
+                smooth_prev_hero_ty_ = hero_ty;
+                smooth_prev_cam_map_ = map_id;
+                smooth_prev_cam_valid_ = true;
+                smooth_prev_hero_svalid_ = false;
+            }
+            if (!smooth_prev_hero_svalid_) {
+                const auto& cur_ly = page_layers_[(vga.display_start() >> 15) & 1u];
+                if (cur_ly.valid) {
+                    smooth_prev_hero_sx_ = cur_ly.hx0;
+                    smooth_prev_hero_sy_ = cur_ly.hy0;
+                    smooth_prev_hero_svalid_ = true;
+                }
+            }
+        }
+    } else {
+        smooth_step_.active = false;
+        ow_scroll_flips_left_ = 0;
+        smooth_prev_cam_valid_ = false;
+        smooth_prev_hero_svalid_ = false;
+        smooth_prev_pal_valid_ = false;
+    }
+
     if (host.present_frame) {
         host.present_frame(vga, virtual_tick_count);
         vga.clear_dirty();

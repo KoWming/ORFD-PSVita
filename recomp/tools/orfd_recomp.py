@@ -1123,6 +1123,16 @@ def emit_cpp(module_name: str, mod_id: int, dat_filename: str, img: MzImage, ins
                 "m.mem_r16(c.ds, 0x0072u) == 1u) "
                 "{ c.set_ax(0u); uint16_t _rip=m.pop16(), _rcs=m.pop16(); c.cs=_rcs; c.ip=_rip; return true; }"
             ),
+            # 60Hz Smooth-Scroll 3-layer separation & exact Overworld 8px half-step hooks (read-only)
+            (0x1299, 0x07c4): "m.orfield_on_sprites_begin();",
+            (0x1299, 0x08b6): "m.orfield_on_fg_npcs_end();",
+            (0x1299, 0x08cc): "m.orfield_on_sprites_end();",
+            (0x1299, 0x0b92): "m.orfield_on_sprite_draw_enter();",
+            (0x1299, 0x0c24): "m.orfield_on_sprite_draw_exit();",
+            (0x1f05, 0x0978): "m.orfield_arm_overworld_scroll(8, 0);",
+            (0x1f05, 0x0d29): "m.orfield_arm_overworld_scroll(-8, 0);",
+            (0x1f05, 0x11c8): "m.orfield_arm_overworld_scroll(0, 8);",
+            (0x1f05, 0x1691): "m.orfield_arm_overworld_scroll(0, -8);",
         } if module_name.upper() == "ORFIELD" else {}
 
         for idx, ip in enumerate(sub):

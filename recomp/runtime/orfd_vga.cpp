@@ -47,6 +47,10 @@ void VgaDevice::reset() {
     pending_scroll_dx_ = pending_scroll_dy_ = 0;
     pending_scroll_page_ = 0;
     last_scroll_ = ScrollEvent{};
+    write_mask_buf_ = nullptr;
+    write_mask_page_ = 0;
+    write_mask_min_off_ = 0xFFFFu;
+    write_mask_max_off_ = 0u;
 }
 
 uint8_t VgaDevice::mem_read(uint16_t offset) {
@@ -81,6 +85,9 @@ void VgaDevice::mem_write(uint16_t offset, uint8_t value) {
         if (mm & 2u) planes_[1][offset] = latch_[1];
         if (mm & 4u) planes_[2][offset] = latch_[2];
         if (mm & 8u) planes_[3][offset] = latch_[3];
+        if (__builtin_expect(write_mask_buf_ != nullptr, 0)) {
+            record_write_mask(offset, 1u, 0u, 0xFFu);
+        }
         vram_dirty_ = true;
         mark_offset_dirty(offset);
         return;
@@ -89,6 +96,9 @@ void VgaDevice::mem_write(uint16_t offset, uint8_t value) {
     const uint8_t rotate = data_rotate_ & 0x07u;
     const uint8_t alu_op = (data_rotate_ >> 3) & 0x03u;
     const uint8_t rot_val = rotate ? static_cast<uint8_t>((value >> rotate) | (value << (8 - rotate))) : value;
+    if (__builtin_expect(write_mask_buf_ != nullptr, 0)) {
+        record_write_mask(offset, write_mode, alu_op, rot_val);
+    }
 
     if (write_mode == 0) {
         // Ultra-fast path: direct write (no set/reset, no ALU, full bitmask)
@@ -253,6 +263,20 @@ bool VgaDevice::fast_copy_ram_to_vram(const uint8_t* src, uint16_t dst_off, uint
         if (mm & 2u) std::memcpy(planes_[1].data() + dst_off, src, count);
         if (mm & 4u) std::memcpy(planes_[2].data() + dst_off, src, count);
         if (mm & 8u) std::memcpy(planes_[3].data() + dst_off, src, count);
+    }
+    if (__builtin_expect(write_mask_buf_ != nullptr, 0)) {
+        const uint16_t rel0 = static_cast<uint16_t>(dst_off - write_mask_page_);
+        if (rel0 < 32000u) {
+            const uint32_t span = (static_cast<uint32_t>(rel0) + count <= 32000u)
+                                      ? count
+                                      : (32000u - rel0);
+            if (span > 0u) {
+                std::memset(write_mask_buf_ + rel0, 0xFF, span);
+                if (rel0 < write_mask_min_off_) write_mask_min_off_ = rel0;
+                const uint16_t rel_end = static_cast<uint16_t>(rel0 + span - 1u);
+                if (rel_end > write_mask_max_off_) write_mask_max_off_ = rel_end;
+            }
+        }
     }
     g_orfd_vga_write_seq += count;
     vram_dirty_ = true;

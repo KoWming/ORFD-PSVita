@@ -33,6 +33,7 @@ unsigned int _newlib_heap_size_user = 96 * 1024 * 1024;
 namespace orfd::recomp {
 extern int g_orfd_walk_speed_mode;
 extern bool g_orfd_overworld_no_encounter;
+extern bool g_orfd_smooth_scroll_enabled;
 namespace mod_opening { ModuleDescriptor descriptor(); }
 namespace mod_ortitle { ModuleDescriptor descriptor(); }
 namespace mod_ending  { ModuleDescriptor descriptor(); }
@@ -72,8 +73,11 @@ bool file_exists(const std::string& path) {
     return sceIoGetstat(path.c_str(), &st) >= 0;
 }
 
-// Native PS Vita kernel thread audio pump pinned exclusively to CPU Core 1 (0x20000)
-// Pure 16.16 fixed-point resampler (zero float math) + zero Core-0 preemption!
+// Native PS Vita kernel thread audio pump pinned exclusively to CPU Core 1 (0x20000):
+// - Opens native SCE_AUDIO_OUT_PORT_TYPE_MAIN @ 48000 Hz stereo with 2048-sample grain (42.7 ms headroom)
+//   so PS Vita hardware DAC & Vita3K SDL/Cubeb output directly with ZERO host resampling or BGM ALC pumping!
+// - Triple-buffered 64-byte-aligned ping-pong DMA ring (never overwrites an in-flight buffer!)
+// - Zero-drift integer Catmull-Rom 44.1k->48k + 8-tap half-band FIR + Core-2 RAM track cache inside AudioEngine.
 class VitaAudioThread {
 public:
     explicit VitaAudioThread(orfd::recomp::AudioEngine& engine) : engine_(engine) {}
@@ -82,8 +86,9 @@ public:
     bool start() {
         if (thid_ >= 0) return true;
         running_.store(true);
+        // Priority 0x60 = high real-time audio priority on Core 1 (never starved by Core 0/2!)
         thid_ = sceKernelCreateThread("orfd_audio", &VitaAudioThread::thread_entry,
-                                      0x70, 0x20000, 0, 0x20000, nullptr);
+                                      0x60, 0x20000, 0, 0x20000, nullptr);
         if (thid_ < 0) {
             running_.store(false);
             return false;
@@ -102,7 +107,7 @@ public:
         bool clean = true;
         if (running_.exchange(false)) {
             if (thid_ >= 0) {
-                SceUInt timeout = 500000u; // 500 ms bounded wait (~21 audio grains)
+                SceUInt timeout = 500000u; // 500 ms bounded wait (~11 audio grains)
                 const int wrc = sceKernelWaitThreadEnd(thid_, nullptr, &timeout);
                 if (wrc >= 0) {
                     sceKernelDeleteThread(thid_);
@@ -116,6 +121,12 @@ public:
     }
 
 private:
+    static constexpr int kGrain = 2048; // 42.7 ms @ 48 kHz (multiple of 64, eliminates Overworld underruns!)
+    static constexpr int kRingSlots = 3;
+    struct alignas(64) AudioGrainBuf {
+        int16_t pcm[kGrain * 2]{};
+    };
+
     static int thread_entry(SceSize args, void* argp) {
         if (args < sizeof(VitaAudioThread*) || !argp) return 0;
         VitaAudioThread* self = nullptr;
@@ -125,49 +136,35 @@ private:
     }
 
     void run() {
-        constexpr int kGrain = 1024;
-        int out_rate = orfd::recomp::AudioEngine::kOutputRate; // 44100 Hz
-        int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, kGrain,
+        // Prefer native PS Vita MAIN port @ 48000 Hz stereo (zero host/Vita3K resampling, immune to BGM ALC/mute!)
+        int out_rate = orfd::recomp::AudioEngine::kVitaNativeRate; // 48000 Hz
+        int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain,
                                        out_rate, SCE_AUDIO_OUT_MODE_STEREO);
         if (port < 0) {
-            out_rate = 48000;
-            port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain,
+            out_rate = orfd::recomp::AudioEngine::kOutputRate; // 44100 Hz fallback
+            port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, kGrain,
                                        out_rate, SCE_AUDIO_OUT_MODE_STEREO);
+            if (port >= 0) {
+                sceAudioOutSetAlcMode(SCE_AUDIO_ALC_OFF);
+            }
         }
         if (port < 0) return;
+
         int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
         sceAudioOutSetVolume(port,
             static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH),
             vol);
-        std::vector<int16_t> out_pcm(static_cast<size_t>(kGrain) * 2u, 0);
-        if (out_rate == orfd::recomp::AudioEngine::kOutputRate) {
-            while (running_.load()) {
-                engine_.mix_stereo_44100(out_pcm.data(), kGrain);
-                sceAudioOutOutput(port, out_pcm.data());
-            }
-        } else {
-            // Pure 16.16 fixed-point linear resample 44100 Hz -> 48000 Hz
-            constexpr int kSrcGrain = 941;
-            constexpr uint32_t kStep16 = static_cast<uint32_t>((44100ull << 16) / 48000ull);
-            std::vector<int16_t> src_pcm(static_cast<size_t>(kSrcGrain + 1) * 2u, 0);
-            while (running_.load()) {
-                engine_.mix_stereo_44100(src_pcm.data(), kSrcGrain);
-                src_pcm[kSrcGrain * 2 + 0] = src_pcm[(kSrcGrain - 1) * 2 + 0];
-                src_pcm[kSrcGrain * 2 + 1] = src_pcm[(kSrcGrain - 1) * 2 + 1];
-                uint32_t pos16 = 0;
-                for (int i = 0; i < kGrain; ++i) {
-                    const int i0 = std::min(static_cast<int>(pos16 >> 16), kSrcGrain - 1);
-                    const int i1 = i0 + 1;
-                    const int32_t frac = static_cast<int32_t>(pos16 & 0xFFFFu);
-                    const int32_t l0 = src_pcm[i0 * 2 + 0], l1 = src_pcm[i1 * 2 + 0];
-                    const int32_t r0 = src_pcm[i0 * 2 + 1], r1 = src_pcm[i1 * 2 + 1];
-                    out_pcm[i * 2 + 0] = static_cast<int16_t>(l0 + (((l1 - l0) * frac) >> 16));
-                    out_pcm[i * 2 + 1] = static_cast<int16_t>(r0 + (((r1 - r0) * frac) >> 16));
-                    pos16 += kStep16;
-                }
-                sceAudioOutOutput(port, out_pcm.data());
-            }
+
+        // Triple-buffered ping-pong DMA ring (hardware DMA reads slot N while CPU mixes slot N+1!)
+        auto ring = std::make_unique<AudioGrainBuf[]>(kRingSlots);
+        int slot = 0;
+        while (running_.load()) {
+            int16_t* dst = ring[slot].pcm;
+            engine_.mix_stereo(dst, kGrain, out_rate);
+            sceAudioOutOutput(port, dst);
+            slot = (slot + 1) % kRingSlots;
         }
+        sceAudioOutOutput(port, nullptr); // Flush final queued DMA buffer before release
         sceAudioOutReleasePort(port);
     }
 
@@ -177,16 +174,27 @@ private:
 };
 
 // Hardware-scaled vita2d GPU renderer using A8B8G8R8 triple-buffered ring textures +
-// CPU shadow framebuffer (for O(dirty_rows) ARM32 NEON scanout) + triple-buffered cached Chinese OSD/Toast/FPS textures!
+// CPU shadow framebuffer (for O(dirty_rows) ARM32 NEON scanout) +
+// 60Hz 3-layer sub-pixel smooth-scroll compositor (clean panorama + locked hero + scrolling fg) +
+// triple-buffered cached Chinese OSD/Toast/FPS textures!
 class VitaGpuDisplay {
 public:
     static constexpr int kRingCount = 3;
+    static constexpr int kPanoPad   = 16;
+    static constexpr int kPanoW     = kGameW + kPanoPad * 2; // 672 (32px aligned)
+    static constexpr int kPanoH     = kGameH + kPanoPad * 2; // 432
+    static constexpr int kHeroMax   = 128;
+    static constexpr int kFgMax     = 160;
 
     bool init() {
         vita2d_init();
         vita2d_set_clear_color(RGBA8(0, 0, 0, 255));
         vita2d_set_vblank_wait(1);
         shadow_abgr_.assign(static_cast<size_t>(kGameW) * kGameH, 0xFF000000u);
+        prev_clean_bg_.assign(static_cast<size_t>(kGameW) * kGameH, 0xFF000000u);
+        cur_clean_bg_.assign(static_cast<size_t>(kGameW) * kGameH, 0xFF000000u);
+        hero_buf_.assign(static_cast<size_t>(kHeroMax) * kHeroMax, 0u);
+        fg_buf_.assign(static_cast<size_t>(kFgMax) * kFgMax, 0u);
         toast_buf_.assign(static_cast<size_t>(orfd::osd::kToastW) * orfd::osd::kToastH, 0u);
         fps_buf_.assign(static_cast<size_t>(orfd::osd::kFpsW) * orfd::osd::kFpsH, 0u);
         splash_buf_.assign(static_cast<size_t>(orfd::osd::kSplashW) * orfd::osd::kSplashH, 0u);
@@ -195,6 +203,22 @@ public:
             if (!tex_[i]) return false;
             vita2d_texture_set_filters(tex_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
             stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(tex_[i]) / 4u);
+
+            pano_tex_[i] = vita2d_create_empty_texture(kPanoW, kPanoH);
+            if (pano_tex_[i]) {
+                vita2d_texture_set_filters(pano_tex_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+                pano_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(pano_tex_[i]) / 4u);
+            }
+            hero_tex_[i] = vita2d_create_empty_texture(kHeroMax, kHeroMax);
+            if (hero_tex_[i]) {
+                vita2d_texture_set_filters(hero_tex_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+                hero_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(hero_tex_[i]) / 4u);
+            }
+            fg_tex_[i] = vita2d_create_empty_texture(kFgMax, kFgMax);
+            if (fg_tex_[i]) {
+                vita2d_texture_set_filters(fg_tex_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+                fg_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(fg_tex_[i]) / 4u);
+            }
 
             osd_tex_[i] = vita2d_create_empty_texture(orfd::osd::kOsdW, orfd::osd::kOsdH);
             if (osd_tex_[i]) {
@@ -238,6 +262,9 @@ public:
         vita2d_wait_rendering_done();
         for (int i = 0; i < kRingCount; ++i) {
             if (tex_[i])       { vita2d_free_texture(tex_[i]);       tex_[i] = nullptr; }
+            if (pano_tex_[i])  { vita2d_free_texture(pano_tex_[i]);  pano_tex_[i] = nullptr; }
+            if (hero_tex_[i])  { vita2d_free_texture(hero_tex_[i]);  hero_tex_[i] = nullptr; }
+            if (fg_tex_[i])    { vita2d_free_texture(fg_tex_[i]);    fg_tex_[i] = nullptr; }
             if (osd_tex_[i])   { vita2d_free_texture(osd_tex_[i]);   osd_tex_[i] = nullptr; }
             if (toast_tex_[i]) { vita2d_free_texture(toast_tex_[i]); toast_tex_[i] = nullptr; }
             if (fps_tex_[i])   { vita2d_free_texture(fps_tex_[i]);   fps_tex_[i] = nullptr; }
@@ -250,7 +277,21 @@ public:
         linear_ = linear;
         const auto f = linear_ ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
         for (int i = 0; i < kRingCount; ++i) {
-            if (tex_[i]) vita2d_texture_set_filters(tex_[i], f, f);
+            if (tex_[i])      vita2d_texture_set_filters(tex_[i], f, f);
+            if (pano_tex_[i]) vita2d_texture_set_filters(pano_tex_[i], f, f);
+            if (hero_tex_[i]) vita2d_texture_set_filters(hero_tex_[i], f, f);
+            if (fg_tex_[i])   vita2d_texture_set_filters(fg_tex_[i], f, f);
+        }
+    }
+
+    void invalidate_smooth_scroll() {
+        smooth_active_ = false;
+        has_prev_clean_bg_ = false;
+        if (tex_stale_ && has_uploaded_ && tex_[cur_]) {
+            blit_cpu_to_tex(tex_[cur_], stride_px_[cur_], shadow_abgr_.data(), kGameW, kGameH);
+            last_uploaded_idx_ = cur_;
+            cur_ = (cur_ + 1) % kRingCount;
+            tex_stale_ = false;
         }
     }
 
@@ -290,26 +331,114 @@ public:
         vita2d_swap_buffers();
     }
 
-    void present(const orfd::recomp::VgaDevice& vga, orfd::osd::OsdState& osd, bool freeze_game = false) {
-        vita2d_texture* t = nullptr;
+    void present(const orfd::recomp::VgaDevice& vga, orfd::osd::OsdState& osd, bool freeze_game = false,
+                 const orfd::recomp::Machine::OrfieldSmoothStep* smooth_step = nullptr,
+                 const orfd::recomp::Machine::OrfieldSpriteLayer* sprite_layer = nullptr) {
+        vita2d_texture* t = tex_[last_uploaded_idx_];
         if (!freeze_game || !has_uploaded_) {
             const uint16_t disp_start = vga.display_start();
             const bool full_redraw = !has_uploaded_ || vga.palette_dirty() || disp_start != last_display_start_;
 
-            if (full_redraw || vga.any_dirty_row()) {
-                orfd::recomp::render_vga_abgr32(vga, shadow_abgr_.data(), kGameW,
-                                                full_redraw ? nullptr : vga.dirty_rows_mask());
-                t = tex_[cur_];
-                blit_cpu_to_tex(t, stride_px_[cur_], shadow_abgr_.data(), kGameW, kGameH);
-                last_uploaded_idx_ = cur_;
+            const bool layer_ok = (sprite_layer != nullptr && sprite_layer->valid &&
+                                   sprite_layer->hw > 0 && sprite_layer->hh > 0 &&
+                                   sprite_layer->hw + 2 <= kHeroMax && sprite_layer->hh + 2 <= kHeroMax);
+            const bool want_smooth = osd.smooth_scroll && smooth_step != nullptr &&
+                                     smooth_step->active && smooth_step->step_frames > 1 &&
+                                     (smooth_step->dx != 0 || smooth_step->dy != 0) &&
+                                     layer_ok &&
+                                     pano_tex_[pano_cur_] != nullptr && hero_tex_[pano_cur_] != nullptr;
+
+            const bool bg_ready = (smooth_step != nullptr && smooth_step->hero_only) || has_prev_clean_bg_;
+            if (want_smooth && smooth_step->flip_seq != smooth_last_flip_seq_ && bg_ready) {
+                // New ORFIELD 60Hz smooth step (Camera-Pan OR Edge/Indoor Hero-Glide):
+                // build hero-free Frame B, upload 672x432 panorama (dx=dy=0 when hero_only!) + hero & fg sprites!
+                uint32_t pal[256];
+                vga.fill_palette_abgr(pal);
+                orfd::recomp::render_vga_abgr32(vga, shadow_abgr_.data(), kGameW, nullptr);
+                build_clean_bg(shadow_abgr_, *sprite_layer, pal, cur_clean_bg_);
+
+                const int idx = pano_cur_;
+                const int pano_dx = smooth_step->hero_only ? 0 : smooth_step->dx;
+                const int pano_dy = smooth_step->hero_only ? 0 : smooth_step->dy;
+                stitch_panorama_to_tex(pano_tex_[idx], pano_stride_px_[idx],
+                                       smooth_step->hero_only ? cur_clean_bg_.data() : prev_clean_bg_.data(),
+                                       cur_clean_bg_.data(),
+                                       pano_dx, pano_dy);
+
+                rasterize_masked_sprite(sprite_layer->hero_idx.data(), sprite_layer->hero_mask.data(),
+                                        sprite_layer->hw, sprite_layer->hh, pal, hero_buf_.data());
+                blit_cpu_sub_to_tex(hero_tex_[idx], hero_stride_px_[idx],
+                                    hero_buf_.data(), sprite_layer->hw + 2, sprite_layer->hh + 2);
+
+                smooth_has_fg_ = false;
+                if (sprite_layer->has_fg && fg_tex_[idx] != nullptr &&
+                    sprite_layer->fw > 0 && sprite_layer->fh > 0 &&
+                    sprite_layer->fw + 2 <= kFgMax && sprite_layer->fh + 2 <= kFgMax) {
+                    rasterize_masked_sprite(sprite_layer->fg_idx.data(), sprite_layer->fg_mask.data(),
+                                            sprite_layer->fw, sprite_layer->fh, pal, fg_buf_.data());
+                    blit_cpu_sub_to_tex(fg_tex_[idx], fg_stride_px_[idx],
+                                        fg_buf_.data(), sprite_layer->fw + 2, sprite_layer->fh + 2);
+                    smooth_fx0_ = sprite_layer->fx0;
+                    smooth_fy0_ = sprite_layer->fy0;
+                    smooth_fw_  = sprite_layer->fw;
+                    smooth_fh_  = sprite_layer->fh;
+                    smooth_has_fg_ = true;
+                }
+
+                prev_clean_bg_.swap(cur_clean_bg_);
+                has_prev_clean_bg_ = true;
+                pano_last_idx_ = idx;
+                pano_cur_ = (pano_cur_ + 1) % kRingCount;
+
+                smooth_active_ = true;
+                smooth_hero_only_ = smooth_step->hero_only;
+                smooth_last_flip_seq_ = smooth_step->flip_seq;
+                smooth_k_ = 1;
+                smooth_K_ = smooth_step->step_frames;
+                smooth_dx_ = smooth_step->dx;
+                smooth_dy_ = smooth_step->dy;
+                smooth_hx0_ = sprite_layer->hx0;
+                smooth_hy0_ = sprite_layer->hy0;
+                smooth_hw_  = sprite_layer->hw;
+                smooth_hh_  = sprite_layer->hh;
                 last_display_start_ = disp_start;
                 has_uploaded_ = true;
-                cur_ = (cur_ + 1) % kRingCount;
+                tex_stale_ = true;
+            } else if (want_smooth && smooth_step->flip_seq == smooth_last_flip_seq_ &&
+                       smooth_active_ && smooth_k_ < smooth_K_ && !vga.any_dirty_row()) {
+                // Sub-pixel 60Hz interpolation frames k = 2..K (ZERO VGA scanout, ZERO VRAM upload!)
+                // Automatically drops out to live tex_ if player stops (k==K) or dialogue/menu draws onto displayed page!
+                ++smooth_k_;
             } else {
-                t = tex_[last_uploaded_idx_];
+                smooth_active_ = false;
+                const bool need_scan = full_redraw || vga.any_dirty_row();
+                if (need_scan) {
+                    orfd::recomp::render_vga_abgr32(vga, shadow_abgr_.data(), kGameW,
+                                                    full_redraw ? nullptr : vga.dirty_rows_mask());
+                }
+                if (need_scan || tex_stale_) {
+                    t = tex_[cur_];
+                    blit_cpu_to_tex(t, stride_px_[cur_], shadow_abgr_.data(), kGameW, kGameH);
+                    last_uploaded_idx_ = cur_;
+                    last_display_start_ = disp_start;
+                    has_uploaded_ = true;
+                    tex_stale_ = false;
+                    cur_ = (cur_ + 1) % kRingCount;
+                } else {
+                    t = tex_[last_uploaded_idx_];
+                }
+                // Keep clean Frame A primed while standing in ORFIELD so even step #1 glides smoothly!
+                if (osd.smooth_scroll && layer_ok) {
+                    if (need_scan || !has_prev_clean_bg_) {
+                        uint32_t pal[256];
+                        vga.fill_palette_abgr(pal);
+                        build_clean_bg(shadow_abgr_, *sprite_layer, pal, prev_clean_bg_);
+                        has_prev_clean_bg_ = true;
+                    }
+                } else {
+                    has_prev_clean_bg_ = false;
+                }
             }
-        } else {
-            t = tex_[last_uploaded_idx_];
         }
 
         // Incremental dirty-row CPU-RAM rasterization + triple-buffered dirty-span GPU blit (zero tearing, <0.2 ms!)
@@ -345,7 +474,67 @@ public:
 
         vita2d_start_drawing();
         vita2d_clear_screen();
-        vita2d_draw_texture_scale(t, x, y, sx, sy);
+        if (smooth_active_ && osd.smooth_scroll &&
+            pano_tex_[pano_last_idx_] != nullptr && hero_tex_[pano_last_idx_] != nullptr) {
+            // Strict A -> B non-extrapolating 60Hz sub-pixel interpolation (0 rebound on stop!):
+            // - Camera-Pan mode (smooth_hero_only_ == false): background & fg glide by +rem, hero stays locked
+            // - Edge/Indoor Hero-Glide mode (smooth_hero_only_ == true): background & fg stay locked, hero glides by -rem!
+            const float frac = static_cast<float>(smooth_k_) / static_cast<float>(std::max(1, smooth_K_));
+            const float rem_x = (1.0f - frac) * static_cast<float>(smooth_dx_);
+            const float rem_y = (1.0f - frac) * static_cast<float>(smooth_dy_);
+            const float bg_off_x = smooth_hero_only_ ? 0.0f : rem_x;
+            const float bg_off_y = smooth_hero_only_ ? 0.0f : rem_y;
+            const float hero_off_x = smooth_hero_only_ ? -rem_x : 0.0f;
+            const float hero_off_y = smooth_hero_only_ ? -rem_y : 0.0f;
+
+            // Layer 1: Clean hero-free background (672x432 panorama)
+            vita2d_draw_texture_part_scale(
+                pano_tex_[pano_last_idx_], x, y,
+                static_cast<float>(kPanoPad) - bg_off_x,
+                static_cast<float>(kPanoPad) - bg_off_y,
+                static_cast<float>(kGameW), static_cast<float>(kGameH), sx, sy);
+
+            // Layer 2: Hero sprite (clipped cleanly to viewport [0,640)x[0,400))
+            {
+                float hdx = static_cast<float>(smooth_hx0_) + hero_off_x;
+                float hdy = static_cast<float>(smooth_hy0_) + hero_off_y;
+                float htx = 1.0f, hty = 1.0f;
+                float htw = static_cast<float>(smooth_hw_);
+                float hth = static_cast<float>(smooth_hh_);
+                if (hdx < 0.0f) { htx -= hdx; htw += hdx; hdx = 0.0f; }
+                if (hdy < 0.0f) { hty -= hdy; hth += hdy; hdy = 0.0f; }
+                if (hdx + htw > static_cast<float>(kGameW)) htw = static_cast<float>(kGameW) - hdx;
+                if (hdy + hth > static_cast<float>(kGameH)) hth = static_cast<float>(kGameH) - hdy;
+                if (htw > 0.0f && hth > 0.0f) {
+                    vita2d_draw_texture_part_scale(
+                        hero_tex_[pano_last_idx_],
+                        x + hdx * sx, y + hdy * sy,
+                        htx, hty, htw, hth, sx, sy);
+                }
+            }
+
+            // Layer 3: Foreground roofs / in-front NPCs locked to background (clipped to viewport!)
+            if (smooth_has_fg_ && fg_tex_[pano_last_idx_] != nullptr) {
+                float dx0 = static_cast<float>(smooth_fx0_) + bg_off_x;
+                float dy0 = static_cast<float>(smooth_fy0_) + bg_off_y;
+                float tx0 = 1.0f;
+                float ty0 = 1.0f;
+                float tw  = static_cast<float>(smooth_fw_);
+                float th  = static_cast<float>(smooth_fh_);
+                if (dx0 < 0.0f) { tx0 -= dx0; tw += dx0; dx0 = 0.0f; }
+                if (dy0 < 0.0f) { ty0 -= dy0; th += dy0; dy0 = 0.0f; }
+                if (dx0 + tw > static_cast<float>(kGameW)) tw = static_cast<float>(kGameW) - dx0;
+                if (dy0 + th > static_cast<float>(kGameH)) th = static_cast<float>(kGameH) - dy0;
+                if (tw > 0.0f && th > 0.0f) {
+                    vita2d_draw_texture_part_scale(
+                        fg_tex_[pano_last_idx_],
+                        x + dx0 * sx, y + dy0 * sy,
+                        tx0, ty0, tw, th, sx, sy);
+                }
+            }
+        } else {
+            vita2d_draw_texture_scale(t, x, y, sx, sy);
+        }
 
         // Optional crisp FPS badge (top-left)
         if (osd.show_fps && has_fps_uploaded_ && fps_tex_[fps_last_idx_]) {
@@ -429,8 +618,144 @@ private:
         }
     }
 
+    static void blit_cpu_sub_to_tex(vita2d_texture* t, int dst_stride_px,
+                                    const uint32_t* src, int sub_w, int sub_h) {
+        uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(t));
+        for (int y = 0; y < sub_h; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * dst_stride_px,
+                        src + static_cast<size_t>(y) * sub_w,
+                        static_cast<size_t>(sub_w) * sizeof(uint32_t));
+        }
+    }
+
+    // Build hero-free background frame by restoring exact VGA pixels saved before hero sprite blit
+    static void build_clean_bg(const std::vector<uint32_t>& raw_fb,
+                               const orfd::recomp::Machine::OrfieldSpriteLayer& ly,
+                               const uint32_t pal[256],
+                               std::vector<uint32_t>& out_bg) {
+        std::memcpy(out_bg.data(), raw_fb.data(), raw_fb.size() * sizeof(uint32_t));
+        for (int y = 0; y < ly.hh; ++y) {
+            const int dy = ly.hy0 + y;
+            if (dy < 0 || dy >= kGameH) continue;
+            uint32_t* dst = out_bg.data() + static_cast<size_t>(dy) * kGameW + ly.hx0;
+            const uint8_t* mrow = ly.hero_mask.data() + static_cast<size_t>(y) * ly.hw;
+            const uint8_t* urow = ly.under_hero_idx.data() + static_cast<size_t>(y) * ly.hw;
+            for (int x = 0; x < ly.hw; ++x) {
+                if (mrow[x]) dst[x] = pal[urow[x] & 15u];
+            }
+        }
+    }
+
+    // Rasterize masked sprite with 1px transparent padding + neighbor RGB bleed (zero bilinear dark halo!)
+    static void rasterize_masked_sprite(const uint8_t* idx_buf, const uint8_t* mask_buf,
+                                        int w, int h, const uint32_t pal[256], uint32_t* out) {
+        const int pw = w + 2;
+        const int ph = h + 2;
+        std::memset(out, 0, static_cast<size_t>(pw) * static_cast<size_t>(ph) * sizeof(uint32_t));
+        for (int y = 0; y < h; ++y) {
+            uint32_t* drow = out + static_cast<size_t>(y + 1) * pw + 1;
+            const uint8_t* irow = idx_buf + static_cast<size_t>(y) * w;
+            const uint8_t* mrow = mask_buf + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                if (mrow[x]) {
+                    drow[x] = pal[irow[x] & 15u] | 0xFF000000u;
+                }
+            }
+        }
+        // Dilate RGB (keeping alpha == 0) onto 4-connected transparent edge neighbors for clean bilinear filtering
+        for (int y = 0; y < ph; ++y) {
+            uint32_t* row = out + static_cast<size_t>(y) * pw;
+            for (int x = 0; x < pw; ++x) {
+                if ((row[x] & 0xFF000000u) != 0u) continue;
+                uint32_t nb = 0u;
+                if (x > 0 && (row[x - 1] & 0xFF000000u))           nb = row[x - 1];
+                else if (x + 1 < pw && (row[x + 1] & 0xFF000000u)) nb = row[x + 1];
+                else if (y > 0 && (out[(y - 1) * pw + x] & 0xFF000000u))      nb = out[(y - 1) * pw + x];
+                else if (y + 1 < ph && (out[(y + 1) * pw + x] & 0xFF000000u)) nb = out[(y + 1) * pw + x];
+                if (nb != 0u) row[x] = nb & 0x00FFFFFFu;
+            }
+        }
+    }
+
+    // Stitch 672x432 panorama (cur_bg center + prev_bg leaving edge + 1px bilinear clamp border)
+    // Writes strictly write-only into CDRAM from cached CPU RAM (zero uncached CDRAM read-backs!).
+    static void stitch_panorama_to_tex(vita2d_texture* t, int dst_stride,
+                                       const uint32_t* prev_bg, const uint32_t* cur_bg,
+                                       int dx, int dy) {
+        uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(t));
+        const int adx = std::clamp(dx, -kPanoPad, kPanoPad);
+        const int ady = std::clamp(dy, -kPanoPad, kPanoPad);
+
+        // Helper: write one panorama row y in [0..kPanoH-1] with 1px left/right edge clamping
+        auto write_pano_row = [&](int py, const uint32_t* center_row, const uint32_t* edge_row) {
+            uint32_t* drow = dst + static_cast<size_t>(py) * dst_stride;
+            if (adx > 0 && edge_row != nullptr) {
+                const int x0 = kPanoPad - adx;
+                if (x0 > 0) drow[x0 - 1] = edge_row[0];
+                std::memcpy(drow + x0, edge_row, static_cast<size_t>(adx) * sizeof(uint32_t));
+                std::memcpy(drow + kPanoPad, center_row, static_cast<size_t>(kGameW) * sizeof(uint32_t));
+                drow[kPanoPad + kGameW] = center_row[kGameW - 1];
+            } else if (adx < 0 && edge_row != nullptr) {
+                const int w = -adx;
+                drow[kPanoPad - 1] = center_row[0];
+                std::memcpy(drow + kPanoPad, center_row, static_cast<size_t>(kGameW) * sizeof(uint32_t));
+                std::memcpy(drow + kPanoPad + kGameW, edge_row + (kGameW - w), static_cast<size_t>(w) * sizeof(uint32_t));
+                if (kPanoPad + kGameW + w < kPanoW) {
+                    drow[kPanoPad + kGameW + w] = edge_row[kGameW - 1];
+                }
+            } else {
+                drow[kPanoPad - 1] = center_row[0];
+                std::memcpy(drow + kPanoPad, center_row, static_cast<size_t>(kGameW) * sizeof(uint32_t));
+                drow[kPanoPad + kGameW] = center_row[kGameW - 1];
+            }
+        };
+
+        // Top leaving strip (scrolling Down: ady > 0) + 1px top clamp row
+        if (ady > 0) {
+            const int y0 = kPanoPad - ady;
+            if (y0 > 0) write_pano_row(y0 - 1, prev_bg, nullptr);
+            for (int y = 0; y < ady; ++y) {
+                write_pano_row(y0 + y, prev_bg + static_cast<size_t>(y) * kGameW, nullptr);
+            }
+        } else {
+            // 1px top clamp row above cur_bg row 0
+            write_pano_row(kPanoPad - 1, cur_bg, prev_bg);
+        }
+
+        // Main 400 rows (cur_bg center + horizontal leaving strip if adx != 0)
+        for (int y = 0; y < kGameH; ++y) {
+            write_pano_row(kPanoPad + y,
+                           cur_bg + static_cast<size_t>(y) * kGameW,
+                           prev_bg + static_cast<size_t>(y) * kGameW);
+        }
+
+        // Bottom leaving strip (scrolling Up: ady < 0) + 1px bottom clamp row
+        if (ady < 0) {
+            const int h = -ady;
+            for (int y = 0; y < h; ++y) {
+                write_pano_row(kPanoPad + kGameH + y,
+                               prev_bg + static_cast<size_t>(kGameH - h + y) * kGameW, nullptr);
+            }
+            if (kPanoPad + kGameH + h < kPanoH) {
+                write_pano_row(kPanoPad + kGameH + h,
+                               prev_bg + static_cast<size_t>(kGameH - 1) * kGameW, nullptr);
+            }
+        } else {
+            // 1px bottom clamp row below cur_bg row 399
+            write_pano_row(kPanoPad + kGameH,
+                           cur_bg + static_cast<size_t>(kGameH - 1) * kGameW,
+                           prev_bg + static_cast<size_t>(kGameH - 1) * kGameW);
+        }
+    }
+
     vita2d_texture* tex_[kRingCount]{nullptr, nullptr, nullptr};
     int stride_px_[kRingCount]{kGameW, kGameW, kGameW};
+    vita2d_texture* pano_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int pano_stride_px_[kRingCount]{kPanoW, kPanoW, kPanoW};
+    vita2d_texture* hero_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int hero_stride_px_[kRingCount]{kHeroMax, kHeroMax, kHeroMax};
+    vita2d_texture* fg_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int fg_stride_px_[kRingCount]{kFgMax, kFgMax, kFgMax};
     vita2d_texture* osd_tex_[kRingCount]{nullptr, nullptr, nullptr};
     int osd_stride_px_[kRingCount]{orfd::osd::kOsdW, orfd::osd::kOsdW, orfd::osd::kOsdW};
     vita2d_texture* toast_tex_[kRingCount]{nullptr, nullptr, nullptr};
@@ -441,11 +766,29 @@ private:
     int splash_stride_px_ = orfd::osd::kSplashW;
     orfd::osd::OsdCardCache osd_cache_;
     std::vector<uint32_t> shadow_abgr_;
+    std::vector<uint32_t> prev_clean_bg_;
+    std::vector<uint32_t> cur_clean_bg_;
+    std::vector<uint32_t> hero_buf_;
+    std::vector<uint32_t> fg_buf_;
     std::vector<uint32_t> toast_buf_;
     std::vector<uint32_t> fps_buf_;
     std::vector<uint32_t> splash_buf_;
     int cur_ = 0;
     int last_uploaded_idx_ = 0;
+    int pano_cur_ = 0;
+    int pano_last_idx_ = 0;
+    bool has_prev_clean_bg_ = false;
+    bool smooth_active_ = false;
+    bool smooth_hero_only_ = false;
+    bool tex_stale_ = false;
+    uint64_t smooth_last_flip_seq_ = 0;
+    int smooth_k_ = 0;
+    int smooth_K_ = 1;
+    int16_t smooth_dx_ = 0;
+    int16_t smooth_dy_ = 0;
+    int16_t smooth_hx0_ = 0, smooth_hy0_ = 0, smooth_hw_ = 0, smooth_hh_ = 0;
+    int16_t smooth_fx0_ = 0, smooth_fy0_ = 0, smooth_fw_ = 0, smooth_fh_ = 0;
+    bool smooth_has_fg_ = false;
     int osd_cur_ = 0;
     int osd_last_idx_ = 0;
     bool has_osd_uploaded_ = false;
@@ -546,6 +889,7 @@ int main() {
         const bool loaded_cfg = orfd::osd::load_osd_settings(kSettingsPath, osd);
         gpu.apply_filter(osd.linear_filter);
         orfd::recomp::g_orfd_walk_speed_mode = osd.walk_speed;
+        orfd::recomp::g_orfd_smooth_scroll_enabled = osd.smooth_scroll;
         orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
         m->dash_assist_enabled = osd.dash_assist;
         m->audio.set_bgm_volume(osd.bgm_vol);
@@ -771,8 +1115,8 @@ int main() {
                         rep_next_us = now_us + kRepInitialUs;
                     } else if (cur_dir != 0u && cur_dir == rep_dir) {
                         if (now_us >= rep_next_us) {
-                            // Auto-repeat Up/Down anywhere; Left/Right only on volume sliders (rows 5 & 6)
-                            const uint32_t allow_mask = (osd.cursor == 5 || osd.cursor == 6)
+                            // Auto-repeat Up/Down anywhere; Left/Right only on volume sliders (rows 6 & 7)
+                            const uint32_t allow_mask = (osd.cursor == 6 || osd.cursor == 7)
                                 ? (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT)
                                 : (SCE_CTRL_UP | SCE_CTRL_DOWN);
                             nav_edge |= (cur_dir & allow_mask);
@@ -819,19 +1163,30 @@ int main() {
                                 osd.dirty = true;
                                 break;
                             case 3:
+                                osd.smooth_scroll = !osd.smooth_scroll;
+                                orfd::recomp::g_orfd_smooth_scroll_enabled = osd.smooth_scroll;
+                                if (!osd.smooth_scroll) {
+                                    m->reset_smooth_scroll_state();
+                                    gpu.invalidate_smooth_scroll();
+                                }
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 4:
                                 osd.dash_assist = !osd.dash_assist;
                                 m->dash_assist_enabled = osd.dash_assist;
                                 m->play_wav_index(0x1Au);
                                 settings_dirty = true;
                                 osd.dirty = true;
                                 break;
-                            case 4:
+                            case 5:
                                 osd.square_mode = (osd.square_mode + 1) & 1;
                                 m->play_wav_index(0x1Au);
                                 settings_dirty = true;
                                 osd.dirty = true;
                                 break;
-                            case 5: {
+                            case 6: {
                                 const int next_vol = std::clamp(osd.bgm_vol + (dir ? dir * 10 : 10), 0, 100);
                                 if (next_vol != osd.bgm_vol) {
                                     osd.bgm_vol = next_vol;
@@ -842,7 +1197,7 @@ int main() {
                                 }
                                 break;
                             }
-                            case 6: {
+                            case 7: {
                                 const int next_vol = std::clamp(osd.sfx_vol + (dir ? dir * 10 : 10), 0, 100);
                                 if (next_vol != osd.sfx_vol) {
                                     osd.sfx_vol = next_vol;
@@ -853,13 +1208,13 @@ int main() {
                                 }
                                 break;
                             }
-                            case 7:
+                            case 8:
                                 osd.show_fps = !osd.show_fps;
                                 m->play_wav_index(0x1Au);
                                 settings_dirty = true;
                                 osd.dirty = true;
                                 break;
-                            case 8:
+                            case 9:
                                 osd.instant_save = !osd.instant_save;
                                 m->instant_save_enabled = osd.instant_save;
                                 if (!osd.instant_save) {
@@ -869,14 +1224,14 @@ int main() {
                                 settings_dirty = true;
                                 osd.dirty = true;
                                 break;
-                            case 9:
+                            case 10:
                                 osd.no_encounter = !osd.no_encounter;
                                 orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
                                 m->play_wav_index(osd.no_encounter ? 0x1Au : 0x15u);
                                 settings_dirty = true;
                                 osd.dirty = true;
                                 break;
-                            case 10:
+                            case 11:
                                 if (osd.in_gameplay) {
                                     if (dir != 0) {
                                         osd.gold_step_idx = (osd.gold_step_idx + (dir < 0 ? 3 : 1)) & 3;
@@ -899,7 +1254,7 @@ int main() {
                                     m->play_wav_index(0x15u);
                                 }
                                 break;
-                            case 11:
+                            case 12:
                                 if (confirm && osd.in_gameplay) {
                                     osd.open = false;
                                     log_line("Return to title requested from Chinese OSD menu");
@@ -909,7 +1264,7 @@ int main() {
                                     m->play_wav_index(0x15u);
                                 }
                                 break;
-                            case 12:
+                            case 13:
                                 if (confirm) {
                                     osd.open = false;
                                     log_line("Exit requested from Chinese OSD menu");
@@ -1040,7 +1395,7 @@ int main() {
 
         bool first_frame_logged = false;
         m->host.present_frame = [&](const orfd::recomp::VgaDevice& vga, uint64_t) {
-            gpu.present(vga, osd);
+            gpu.present(vga, osd, false, &m->smooth_scroll_step(), &m->page_sprite_layer(vga.display_start()));
             if (!first_frame_logged) {
                 first_frame_logged = true;
                 log_line("First frame presented OK");
@@ -1070,7 +1425,7 @@ int main() {
 
         VitaAudioThread audio_thread(m->audio);
         if (audio_thread.start()) {
-            log_line("Audio kernel thread started OK (Core 1, 44100 Hz stereo, de-click active)");
+            log_line("Audio kernel thread started OK (Core 1, MAIN 48000 Hz stereo, 2048-grain triple-buffered, FIR+Cubic+RAM preload)");
         } else {
             log_line("WARNING: Audio kernel thread failed to start; continuing muted");
         }

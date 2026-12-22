@@ -290,6 +290,41 @@ public:
     bool try_orfield_fast_ems_map_one();
     bool try_orfield_fast_load_fmap();
 
+    // 60Hz Smooth-Scroll 3-layer separation (read-only hooks, zero game RAM/save mutation)
+    struct OrfieldSpriteLayer {
+        bool valid = false;
+        uint16_t page_base = 0; // 0x0000 or 0x8000
+        int16_t hx0 = 0, hy0 = 0, hw = 0, hh = 0;
+        int16_t fx0 = 0, fy0 = 0, fw = 0, fh = 0;
+        bool has_fg = false;
+        uint64_t capture_seq = 0;
+        std::vector<uint8_t> hero_idx;
+        std::vector<uint8_t> hero_mask;
+        std::vector<uint8_t> under_hero_idx;
+        std::vector<uint8_t> fg_idx;
+        std::vector<uint8_t> fg_mask;
+    };
+    struct OrfieldSmoothStep {
+        bool active = false;
+        bool hero_only = false;   // false: camera pans (dx,dy), hero locked; true: bg static, hero glides (dx,dy)
+        int16_t dx = 0;           // pixel step (+right/-left)
+        int16_t dy = 0;           // pixel step (+down/-up)
+        uint8_t step_frames = 1;  // exact 60Hz hold duration K (4/2 Overworld, 5/3 Town, 1 Turbo)
+        uint64_t flip_seq = 0;    // vga.flip_count() when step became visible
+        uint16_t map_id = 0xFFFFu;
+    };
+    void orfield_on_sprites_begin();
+    void orfield_on_fg_npcs_end();
+    void orfield_on_sprites_end();
+    void orfield_on_sprite_draw_enter();
+    void orfield_on_sprite_draw_exit();
+    void orfield_arm_overworld_scroll(int16_t dx, int16_t dy);
+    void reset_smooth_scroll_state();
+    const OrfieldSmoothStep& smooth_scroll_step() const { return smooth_step_; }
+    const OrfieldSpriteLayer& page_sprite_layer(uint16_t display_start) const {
+        return page_layers_[(display_start >> 15) & 1u];
+    }
+
     // Read an asset directly from OR.DAT by 8.3 name (for HAL preload & clean-room modules)
     bool read_or_dat_entry(const std::string& name, std::vector<uint8_t>& out) const;
 
@@ -430,6 +465,36 @@ private:
 
     // Dev oracle tracking of any unlifted targets
     std::unordered_map<uint32_t, bool> logged_missing_targets_;
+
+    // 60Hz Smooth-Scroll 3-layer capture state (per VGA page 0x0000 / 0x8000)
+    OrfieldSpriteLayer page_layers_[2]{};
+    OrfieldSmoothStep smooth_step_{};
+    uint64_t smooth_last_flip_seq_ = 0;
+    uint64_t sprite_capture_seq_ = 0;
+    int16_t smooth_prev_cam_x_ = 0;
+    int16_t smooth_prev_cam_y_ = 0;
+    uint16_t smooth_prev_hero_tx_ = 0;
+    uint16_t smooth_prev_hero_ty_ = 0;
+    uint16_t smooth_prev_cam_map_ = 0xFFFFu;
+    bool smooth_prev_cam_valid_ = false;
+    int16_t smooth_prev_hero_sx_ = 0;
+    int16_t smooth_prev_hero_sy_ = 0;
+    bool smooth_prev_hero_svalid_ = false;
+    uint8_t smooth_prev_pal_[16][3]{};
+    bool smooth_prev_pal_valid_ = false;
+    int16_t ow_scroll_dx_ = 0;
+    int16_t ow_scroll_dy_ = 0;
+    uint8_t ow_scroll_flips_left_ = 0;
+    uint16_t sprite_cap_page_ = 0;
+    bool sprite_cap_in_hero_ = false;
+    bool sprite_cap_in_fg_ = false;
+    std::array<std::vector<uint8_t>, 4> hero_before_planes_{};
+    std::vector<uint8_t> hero_write_mask_;
+    std::vector<uint8_t> fg_write_mask_;
+    uint16_t hero_mask_dirty_min_ = 0xFFFFu;
+    uint16_t hero_mask_dirty_max_ = 0u;
+    uint16_t fg_mask_dirty_min_ = 0xFFFFu;
+    uint16_t fg_mask_dirty_max_ = 0u;
 };
 
 } // namespace orfd::recomp

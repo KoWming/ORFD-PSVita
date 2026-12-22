@@ -15,10 +15,11 @@ namespace orfd::osd {
 
 struct OsdState {
     bool open = false;
-    int cursor = 0;          // 0..12
+    int cursor = 0;          // 0..13
     int aspect_mode = 0;     // 0=16:10, 1=4:3, 2=Full, 3=1:1
     bool linear_filter = true;
     int walk_speed = 0;      // 0=Normal, 1=Fast 2x, 2=Turbo 60Hz
+    bool smooth_scroll = true; // Default ON: 60Hz 3-layer sub-pixel smooth camera scroll
     bool dash_assist = true; // L-key dash
     int square_mode = 0;     // 0=Dialogue Fast-Forward (15Hz Z pulse), 1=Toggle 2x Walk Speed
     int bgm_vol = 100;       // 0..100
@@ -32,11 +33,11 @@ struct OsdState {
     bool dirty = true;
 };
 
-static constexpr int kOsdRows = 13;
-static constexpr int kOsdRowY0 = 58;
-static constexpr int kOsdRowH = 31;
+static constexpr int kOsdRows = 14;
+static constexpr int kOsdRowY0 = 55;
+static constexpr int kOsdRowH = 30;
 static constexpr int kOsdW = 580;
-static constexpr int kOsdH = 516;
+static constexpr int kOsdH = 526;
 static constexpr int kToastW = 280;
 static constexpr int kToastH = 38;
 static constexpr int kFpsW = 116;
@@ -749,14 +750,14 @@ inline void render_osd_static_bg(Canvas& c) {
     c.draw_japanese_frame(px, py, pw, ph, rad, 244, true, 22.0f, 5.5f);
 
     // Header band clipped strictly inside the rounded inner border (zero corner protrusion!)
-    c.fill_clipped_band(px, py, pw, ph, rad, 4.5f, 4, 52, rgba8(12, 20, 42, 118));
-    c.draw_gold_divider(24, kOsdW - 26, 51, true);
+    c.fill_clipped_band(px, py, pw, ph, rad, 4.5f, 4, 50, rgba8(12, 20, 42, 118));
+    c.draw_gold_divider(24, kOsdW - 26, 49, true);
 
-    // Header title with golden diamond emblem (all vertically centered at y = 28.5)
-    c.draw_diamond(28.0f, 28.5f, 5.0f, rgba8(250, 214, 114, 255), rgba8(24, 16, 8, 240));
-    c.draw_text(42, 13, "天晴传 · 系统设置", rgba8(254, 234, 160), true);
+    // Header title with golden diamond emblem (all vertically centered at y = 27.5)
+    c.draw_diamond(28.0f, 27.5f, 5.0f, rgba8(250, 214, 114, 255), rgba8(24, 16, 8, 240));
+    c.draw_text(42, 12, "天晴传 · 系统设置", rgba8(254, 234, 160), true);
     const char* sub = "PS Vita 原生重编译";
-    c.draw_text(kOsdW - 32 - Canvas::measure_text(sub, false), 17, sub, rgba8(184, 204, 234), false);
+    c.draw_text(kOsdW - 32 - Canvas::measure_text(sub, false), 16, sub, rgba8(184, 204, 234), false);
 
     // Footer control hints bar: smooth SDF solid triangles (▲▼ / ◀▶) + native PS Vita button sprites
     // Exact shared vertical optical centerline = fy + 18.0 (centered between gold divider & inner bottom border)
@@ -819,6 +820,7 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
         "画面比例",
         "画面滤镜",
         "移动速度",
+        "平滑卷轴 (60Hz)",
         "键冲刺",
         "方框键功能",
         "背景音乐音量",
@@ -832,14 +834,14 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
     };
 
     const int ry = kOsdRowY0 + i * kOsdRowH;
-    const float row_cy = static_cast<float>(ry) + 15.5f; // exact center of pill [ry+1, ry+30]
-    const int text22_y = ry;      // kFont22 CJK ink center = ry + 15.20
+    const float row_cy = static_cast<float>(ry) + 15.0f; // exact center of pill [ry+1, ry+29]
+    const int text22_y = ry;      // kFont22 CJK ink center = ry + 15.20 (shadow max y = ry + 29)
     const int icon20_y = ry + 5;  // 20px icon center = ry + 15.00 (+shadow -> 15.5)
     const int icon18_y = ry + 6;  // 18px icon center = ry + 15.00 (+shadow -> 15.5)
     const bool sel = (i == s.cursor);
 
     if (sel) {
-        if (i == 12) {
+        if (i == 13) {
             c.fill_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
                                    static_cast<float>(kOsdRowH - 2), 7.0f,
                                    158, 46, 54, 116, 30, 38, 236, false);
@@ -863,19 +865,19 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
     }
 
     const uint32_t label_col = sel ? rgba8(255, 255, 255)
-                                   : ((i == 12) ? rgba8(244, 166, 160) : rgba8(220, 230, 246));
+                                   : ((i == 13) ? rgba8(244, 166, 160) : rgba8(220, 230, 246));
     const int lx = 46;
-    if (i == 3) {
+    if (i == 4) {
         c.draw_icon(lx, icon18_y, orfd::osd_icons::kIconL24);
         c.draw_text(lx + orfd::osd_icons::kIconL24.w + 6, text22_y, kRowTitles[i], label_col, true);
-    } else if (i == 4) {
+    } else if (i == 5) {
         c.draw_icon(lx + 2, icon20_y, orfd::osd_icons::kIconSquare20);
         c.draw_text(lx + orfd::osd_icons::kIconL24.w + 6, text22_y, kRowTitles[i], label_col, true);
-    } else if (i == 9) {
+    } else if (i == 10) {
         c.draw_text(lx, text22_y, kRowTitles[i], label_col, true);
         const int tw = Canvas::measure_text(kRowTitles[i], true);
         c.draw_icon(lx + tw + 8, icon20_y, orfd::osd_icons::kIconSquare20);
-    } else if (i == 10 && s.in_gameplay) {
+    } else if (i == 11 && s.in_gameplay) {
         char gtitle[64];
         std::snprintf(gtitle, sizeof(gtitle), "增加金钱 (当前: %u)", static_cast<unsigned>(s.current_gold));
         c.draw_text(lx, text22_y, gtitle, label_col, true);
@@ -884,8 +886,8 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
     }
 
     const int val_right = kOsdW - 36;
-    if (i == 5 || i == 6) {
-        const int vol = (i == 5) ? s.bgm_vol : s.sfx_vol;
+    if (i == 6 || i == 7) {
+        const int vol = (i == 6) ? s.bgm_vol : s.sfx_vol;
         const float bar_w = 136.0f, bar_h = 10.0f;
         const float bx = static_cast<float>(val_right) - bar_w - 56.0f;
         const float by = row_cy - bar_h * 0.5f;
@@ -905,7 +907,7 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
         char pct[16];
         std::snprintf(pct, sizeof(pct), "%3d%%", vol);
         const uint32_t pcol = sel ? rgba8(255, 244, 184) : rgba8(198, 218, 246);
-        c.draw_text(val_right - Canvas::measure_text(pct, false), ry + 4, pct, pcol, false);
+        c.draw_text(val_right - Canvas::measure_text(pct, false), ry + 3, pct, pcol, false);
     } else {
         const char* val_str = "";
         uint32_t vcol = sel ? rgba8(255, 242, 162) : rgba8(154, 210, 254);
@@ -914,23 +916,27 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
             case 1: val_str = filter_label_zh(s.linear_filter); break;
             case 2: val_str = walk_speed_label_zh(s.walk_speed); break;
             case 3:
+                val_str = s.smooth_scroll ? "开启" : "关闭 (原版步进)";
+                vcol = s.smooth_scroll ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
+                break;
+            case 4:
                 val_str = s.dash_assist ? "开启" : "关闭";
                 vcol = s.dash_assist ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
                 break;
-            case 4: val_str = square_mode_label_zh(s.square_mode); break;
-            case 7:
+            case 5: val_str = square_mode_label_zh(s.square_mode); break;
+            case 8:
                 val_str = s.show_fps ? "开启" : "关闭";
                 vcol = s.show_fps ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
                 break;
-            case 8:
+            case 9:
                 val_str = s.instant_save ? "开启 (自动续玩)" : "关闭";
                 vcol = s.instant_save ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
                 break;
-            case 9:
+            case 10:
                 val_str = s.no_encounter ? "开启" : "关闭";
                 vcol = s.no_encounter ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
                 break;
-            case 10:
+            case 11:
                 if (s.in_gameplay) {
                     val_str = gold_step_label_zh(s.gold_step_idx);
                     vcol = sel ? rgba8(255, 236, 128) : rgba8(246, 208, 108);
@@ -939,7 +945,7 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
                     vcol = rgba8(156, 168, 190);
                 }
                 break;
-            case 11:
+            case 12:
                 if (s.in_gameplay) {
                     const uint32_t col = sel ? rgba8(255, 242, 162) : rgba8(196, 214, 244);
                     const int w_pre = Canvas::measure_text("按", true);
@@ -957,7 +963,7 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
                     vcol = rgba8(156, 168, 190);
                 }
                 break;
-            case 12: {
+            case 13: {
                 const uint32_t col = sel ? rgba8(255, 230, 224) : rgba8(228, 152, 146);
                 const int w_pre = Canvas::measure_text("按", true);
                 const int w_post = Canvas::measure_text("确认退出", true);
@@ -974,7 +980,7 @@ inline void render_osd_row(Canvas& c, const OsdState& s, int i) {
         }
         if (val_str != nullptr) {
             const int tw = Canvas::measure_text(val_str, true);
-            const bool show_tris = sel && (i != 11) && (i != 12) && !(i == 10 && !s.in_gameplay);
+            const bool show_tris = sel && (i != 12) && (i != 13) && !(i == 11 && !s.in_gameplay);
             if (show_tris) {
                 constexpr float kTriHalfW = 4.2f;
                 constexpr float kTriHalfH = 5.0f;
@@ -1070,17 +1076,18 @@ private:
             if (s.aspect_mode   != prev_.aspect_mode)   dirty_mask |= (1u << 0);
             if (s.linear_filter != prev_.linear_filter) dirty_mask |= (1u << 1);
             if (s.walk_speed    != prev_.walk_speed)    dirty_mask |= (1u << 2);
-            if (s.dash_assist   != prev_.dash_assist)   dirty_mask |= (1u << 3);
-            if (s.square_mode   != prev_.square_mode)   dirty_mask |= (1u << 4);
-            if (s.bgm_vol       != prev_.bgm_vol)       dirty_mask |= (1u << 5);
-            if (s.sfx_vol       != prev_.sfx_vol)       dirty_mask |= (1u << 6);
-            if (s.show_fps      != prev_.show_fps)      dirty_mask |= (1u << 7);
-            if (s.instant_save  != prev_.instant_save)  dirty_mask |= (1u << 8);
-            if (s.no_encounter  != prev_.no_encounter)  dirty_mask |= (1u << 9);
+            if (s.smooth_scroll != prev_.smooth_scroll) dirty_mask |= (1u << 3);
+            if (s.dash_assist   != prev_.dash_assist)   dirty_mask |= (1u << 4);
+            if (s.square_mode   != prev_.square_mode)   dirty_mask |= (1u << 5);
+            if (s.bgm_vol       != prev_.bgm_vol)       dirty_mask |= (1u << 6);
+            if (s.sfx_vol       != prev_.sfx_vol)       dirty_mask |= (1u << 7);
+            if (s.show_fps      != prev_.show_fps)      dirty_mask |= (1u << 8);
+            if (s.instant_save  != prev_.instant_save)  dirty_mask |= (1u << 9);
+            if (s.no_encounter  != prev_.no_encounter)  dirty_mask |= (1u << 10);
             if (s.gold_step_idx != prev_.gold_step_idx ||
                 s.current_gold  != prev_.current_gold  ||
-                s.in_gameplay   != prev_.in_gameplay)   dirty_mask |= (1u << 10);
-            if (s.in_gameplay   != prev_.in_gameplay)   dirty_mask |= (1u << 11);
+                s.in_gameplay   != prev_.in_gameplay)   dirty_mask |= (1u << 11);
+            if (s.in_gameplay   != prev_.in_gameplay)   dirty_mask |= (1u << 12);
         }
 
         if (dirty_mask != 0u) {
@@ -1192,6 +1199,7 @@ inline bool load_osd_settings(const char* path, OsdState& osd) {
         if (std::strcmp(key, "aspect_mode") == 0)        { osd.aspect_mode   = std::clamp(val, 0, 3); any = true; }
         else if (std::strcmp(key, "linear_filter") == 0) { osd.linear_filter = (val != 0); any = true; }
         else if (std::strcmp(key, "walk_speed") == 0)    { osd.walk_speed    = std::clamp(val, 0, 2); any = true; }
+        else if (std::strcmp(key, "smooth_scroll") == 0) { osd.smooth_scroll = (val != 0); any = true; }
         else if (std::strcmp(key, "dash_assist") == 0)   { osd.dash_assist   = (val != 0); any = true; }
         else if (std::strcmp(key, "square_mode") == 0)   { osd.square_mode   = std::clamp(val, 0, 1); any = true; }
         else if (std::strcmp(key, "bgm_vol") == 0)       { osd.bgm_vol       = std::clamp(val, 0, 100); any = true; }
@@ -1217,6 +1225,7 @@ inline bool save_osd_settings(const char* path, const OsdState& osd) {
         "aspect_mode=%d\n"
         "linear_filter=%d\n"
         "walk_speed=%d\n"
+        "smooth_scroll=%d\n"
         "dash_assist=%d\n"
         "square_mode=%d\n"
         "bgm_vol=%d\n"
@@ -1228,6 +1237,7 @@ inline bool save_osd_settings(const char* path, const OsdState& osd) {
         osd.aspect_mode & 3,
         osd.linear_filter ? 1 : 0,
         std::clamp(osd.walk_speed, 0, 2),
+        osd.smooth_scroll ? 1 : 0,
         osd.dash_assist ? 1 : 0,
         osd.square_mode & 1,
         std::clamp(osd.bgm_vol, 0, 100),

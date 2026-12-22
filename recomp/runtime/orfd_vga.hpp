@@ -65,6 +65,19 @@ public:
     const ScrollEvent& last_scroll() const { return last_scroll_; }
     void clear_pending_scroll() { pending_scroll_dx_ = 0; pending_scroll_dy_ = 0; }
 
+    // Optional hardware 1-bit pixel write-mask tracker (for exact 3-layer hero/foreground separation)
+    void begin_write_mask(uint8_t* mask_32000, uint16_t page_base) {
+        write_mask_buf_ = mask_32000;
+        write_mask_page_ = page_base;
+        write_mask_min_off_ = 0xFFFFu;
+        write_mask_max_off_ = 0u;
+    }
+    void end_write_mask(uint16_t* out_min_off = nullptr, uint16_t* out_max_off = nullptr) {
+        if (out_min_off) *out_min_off = write_mask_min_off_;
+        if (out_max_off) *out_max_off = write_mask_max_off_;
+        write_mask_buf_ = nullptr;
+    }
+
     uint16_t display_start() const { return display_start_; }
     const std::array<uint8_t, 65536>& plane(int p) const { return planes_[p & 3]; }
     uint8_t dac_r(int i) const { return dac_[i & 255][0]; }
@@ -153,6 +166,31 @@ private:
     int16_t pending_scroll_dy_ = 0;
     uint16_t pending_scroll_page_ = 0;
     ScrollEvent last_scroll_{};
+    uint8_t* write_mask_buf_ = nullptr;
+    uint16_t write_mask_page_ = 0;
+    uint16_t write_mask_min_off_ = 0xFFFFu;
+    uint16_t write_mask_max_off_ = 0u;
+
+    inline void record_write_mask(uint16_t offset, uint8_t write_mode, uint8_t alu_op, uint8_t rot_val) {
+        const uint16_t rel = static_cast<uint16_t>(offset - write_mask_page_);
+        if (rel >= 32000u) return;
+        uint8_t m = 0u;
+        if (write_mode == 3u) {
+            m = static_cast<uint8_t>(rot_val & bit_mask_);
+        } else if (write_mode == 0u) {
+            if (alu_op == 0u)      m = bit_mask_;
+            else if (alu_op == 1u) m = static_cast<uint8_t>((~rot_val) & bit_mask_);
+            else if (alu_op == 2u) m = static_cast<uint8_t>(rot_val & bit_mask_);
+            else                   m = static_cast<uint8_t>(rot_val & bit_mask_);
+        } else {
+            m = bit_mask_;
+        }
+        if (m != 0u) {
+            write_mask_buf_[rel] |= m;
+            if (rel < write_mask_min_off_) write_mask_min_off_ = rel;
+            if (rel > write_mask_max_off_) write_mask_max_off_ = rel;
+        }
+    }
 
     static inline uint32_t div80_fast(uint32_t v) {
         // Exact for all v in [0, 65535]: floor(v / 80) == (v * 52429u) >> 22 (zero __aeabi_uidiv on ARM32!)
