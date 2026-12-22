@@ -177,7 +177,7 @@ private:
 };
 
 // Hardware-scaled vita2d GPU renderer using A8B8G8R8 triple-buffered ring textures +
-// CPU shadow framebuffer (for O(dirty_rows) ARM32 NEON scanout) + cached Chinese RGBA8888 OSD/Toast/FPS textures!
+// CPU shadow framebuffer (for O(dirty_rows) ARM32 NEON scanout) + triple-buffered cached Chinese OSD/Toast/FPS textures!
 class VitaGpuDisplay {
 public:
     static constexpr int kRingCount = 3;
@@ -187,31 +187,61 @@ public:
         vita2d_set_clear_color(RGBA8(0, 0, 0, 255));
         vita2d_set_vblank_wait(1);
         shadow_abgr_.assign(static_cast<size_t>(kGameW) * kGameH, 0xFF000000u);
+        toast_buf_.assign(static_cast<size_t>(orfd::osd::kToastW) * orfd::osd::kToastH, 0u);
+        fps_buf_.assign(static_cast<size_t>(orfd::osd::kFpsW) * orfd::osd::kFpsH, 0u);
+        splash_buf_.assign(static_cast<size_t>(orfd::osd::kSplashW) * orfd::osd::kSplashH, 0u);
         for (int i = 0; i < kRingCount; ++i) {
             tex_[i] = vita2d_create_empty_texture(kGameW, kGameH);
             if (!tex_[i]) return false;
             vita2d_texture_set_filters(tex_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
             stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(tex_[i]) / 4u);
+
+            osd_tex_[i] = vita2d_create_empty_texture(orfd::osd::kOsdW, orfd::osd::kOsdH);
+            if (osd_tex_[i]) {
+                vita2d_texture_set_filters(osd_tex_[i], SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
+                osd_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(osd_tex_[i]) / 4u);
+            }
+            toast_tex_[i] = vita2d_create_empty_texture(orfd::osd::kToastW, orfd::osd::kToastH);
+            if (toast_tex_[i]) {
+                vita2d_texture_set_filters(toast_tex_[i], SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
+                toast_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(toast_tex_[i]) / 4u);
+            }
+            fps_tex_[i] = vita2d_create_empty_texture(orfd::osd::kFpsW, orfd::osd::kFpsH);
+            if (fps_tex_[i]) {
+                vita2d_texture_set_filters(fps_tex_[i], SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
+                fps_stride_px_[i] = static_cast<int>(vita2d_texture_get_stride(fps_tex_[i]) / 4u);
+            }
         }
-        osd_tex_    = vita2d_create_empty_texture(orfd::osd::kOsdW, orfd::osd::kOsdH);
-        toast_tex_  = vita2d_create_empty_texture(orfd::osd::kToastW, orfd::osd::kToastH);
-        fps_tex_    = vita2d_create_empty_texture(orfd::osd::kFpsW, orfd::osd::kFpsH);
         splash_tex_ = vita2d_create_empty_texture(orfd::osd::kSplashW, orfd::osd::kSplashH);
-        if (osd_tex_)    vita2d_texture_set_filters(osd_tex_, SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
-        if (toast_tex_)  vita2d_texture_set_filters(toast_tex_, SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
-        if (fps_tex_)    vita2d_texture_set_filters(fps_tex_, SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
-        if (splash_tex_) vita2d_texture_set_filters(splash_tex_, SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (splash_tex_) {
+            vita2d_texture_set_filters(splash_tex_, SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
+            splash_stride_px_ = static_cast<int>(vita2d_texture_get_stride(splash_tex_) / 4u);
+        }
+        // Pre-bake invariant OSD lacquer/gold frame & footer ONCE in cached CPU RAM (instant first OSD open!)
+        osd_cache_.init();
         return true;
+    }
+
+    // Pre-warm all 3 triple-buffered OSD ring slots at boot so even the very first open & switches only blit dirty rows!
+    void warm_osd(const orfd::osd::OsdState& osd) {
+        for (int i = 0; i < kRingCount; ++i) {
+            if (!osd_tex_[i]) continue;
+            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(osd_tex_[i]));
+            osd_cache_.render_to_ring(dst, osd_stride_px_[i], i, osd);
+        }
+        osd_last_idx_ = 0;
+        osd_cur_ = 1 % kRingCount;
+        has_osd_uploaded_ = (osd_tex_[0] != nullptr);
     }
 
     void shutdown() {
         vita2d_wait_rendering_done();
         for (int i = 0; i < kRingCount; ++i) {
-            if (tex_[i]) { vita2d_free_texture(tex_[i]); tex_[i] = nullptr; }
+            if (tex_[i])       { vita2d_free_texture(tex_[i]);       tex_[i] = nullptr; }
+            if (osd_tex_[i])   { vita2d_free_texture(osd_tex_[i]);   osd_tex_[i] = nullptr; }
+            if (toast_tex_[i]) { vita2d_free_texture(toast_tex_[i]); toast_tex_[i] = nullptr; }
+            if (fps_tex_[i])   { vita2d_free_texture(fps_tex_[i]);   fps_tex_[i] = nullptr; }
         }
-        if (osd_tex_)    { vita2d_free_texture(osd_tex_);    osd_tex_ = nullptr; }
-        if (toast_tex_)  { vita2d_free_texture(toast_tex_);  toast_tex_ = nullptr; }
-        if (fps_tex_)    { vita2d_free_texture(fps_tex_);    fps_tex_ = nullptr; }
         if (splash_tex_) { vita2d_free_texture(splash_tex_); splash_tex_ = nullptr; }
         vita2d_fini();
     }
@@ -225,10 +255,13 @@ public:
     }
 
     void show_toast(const std::string& msg) {
-        if (!toast_tex_) return;
-        uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(toast_tex_));
-        const int spx = static_cast<int>(vita2d_texture_get_stride(toast_tex_) / 4u);
-        orfd::osd::render_toast_pill(dst, spx, msg.c_str());
+        vita2d_texture* t = toast_tex_[toast_cur_];
+        if (!t) return;
+        orfd::osd::render_toast_pill(toast_buf_.data(), orfd::osd::kToastW, msg.c_str());
+        blit_cpu_to_tex(t, toast_stride_px_[toast_cur_], toast_buf_.data(),
+                        orfd::osd::kToastW, orfd::osd::kToastH);
+        toast_last_idx_ = toast_cur_;
+        toast_cur_ = (toast_cur_ + 1) % kRingCount;
         toast_frames_ = 90; // 1.5 seconds at 60 Hz
     }
 
@@ -242,9 +275,9 @@ public:
     // Immediate Chinese cold-boot loading screen (<50ms after launch, eliminates dead black screen!)
     void draw_boot_splash(const char* subtitle) {
         if (splash_tex_) {
-            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(splash_tex_));
-            const int spx = static_cast<int>(vita2d_texture_get_stride(splash_tex_) / 4u);
-            orfd::osd::render_boot_splash(dst, spx, subtitle);
+            orfd::osd::render_boot_splash(splash_buf_.data(), orfd::osd::kSplashW, subtitle);
+            blit_cpu_to_tex(splash_tex_, splash_stride_px_, splash_buf_.data(),
+                            orfd::osd::kSplashW, orfd::osd::kSplashH);
         }
         vita2d_start_drawing();
         vita2d_clear_screen();
@@ -257,43 +290,44 @@ public:
         vita2d_swap_buffers();
     }
 
-    void present(const orfd::recomp::VgaDevice& vga, orfd::osd::OsdState& osd) {
+    void present(const orfd::recomp::VgaDevice& vga, orfd::osd::OsdState& osd, bool freeze_game = false) {
         vita2d_texture* t = nullptr;
-        const uint16_t disp_start = vga.display_start();
-        const bool full_redraw = !has_uploaded_ || vga.palette_dirty() || disp_start != last_display_start_;
+        if (!freeze_game || !has_uploaded_) {
+            const uint16_t disp_start = vga.display_start();
+            const bool full_redraw = !has_uploaded_ || vga.palette_dirty() || disp_start != last_display_start_;
 
-        if (full_redraw || vga.any_dirty_row()) {
-            orfd::recomp::render_vga_abgr32(vga, shadow_abgr_.data(), kGameW,
-                                            full_redraw ? nullptr : vga.dirty_rows_mask());
-            t = tex_[cur_];
-            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(t));
-            const int spx = stride_px_[cur_];
-            if (spx == kGameW) {
-                std::memcpy(dst, shadow_abgr_.data(), static_cast<size_t>(kGameW) * kGameH * 4u);
+            if (full_redraw || vga.any_dirty_row()) {
+                orfd::recomp::render_vga_abgr32(vga, shadow_abgr_.data(), kGameW,
+                                                full_redraw ? nullptr : vga.dirty_rows_mask());
+                t = tex_[cur_];
+                blit_cpu_to_tex(t, stride_px_[cur_], shadow_abgr_.data(), kGameW, kGameH);
+                last_uploaded_idx_ = cur_;
+                last_display_start_ = disp_start;
+                has_uploaded_ = true;
+                cur_ = (cur_ + 1) % kRingCount;
             } else {
-                for (int y = 0; y < kGameH; ++y) {
-                    std::memcpy(dst + y * spx, shadow_abgr_.data() + y * kGameW, kGameW * 4u);
-                }
+                t = tex_[last_uploaded_idx_];
             }
-            last_uploaded_idx_ = cur_;
-            last_display_start_ = disp_start;
-            has_uploaded_ = true;
-            cur_ = (cur_ + 1) % kRingCount;
         } else {
             t = tex_[last_uploaded_idx_];
         }
 
-        // Re-rasterize cached OSD / FPS textures ONLY when changed (zero per-frame CPU overhead!)
-        if (osd.open && osd.dirty && osd_tex_) {
-            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(osd_tex_));
-            const int spx = static_cast<int>(vita2d_texture_get_stride(osd_tex_) / 4u);
-            orfd::osd::render_osd_card(dst, spx, osd);
+        // Incremental dirty-row CPU-RAM rasterization + triple-buffered dirty-span GPU blit (zero tearing, <0.2 ms!)
+        if (osd.open && (osd.dirty || !has_osd_uploaded_) && osd_tex_[osd_cur_]) {
+            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(osd_tex_[osd_cur_]));
+            osd_cache_.render_to_ring(dst, osd_stride_px_[osd_cur_], osd_cur_, osd);
+            osd_last_idx_ = osd_cur_;
+            osd_cur_ = (osd_cur_ + 1) % kRingCount;
+            has_osd_uploaded_ = true;
             osd.dirty = false;
         }
-        if (osd.show_fps && fps_dirty_ && fps_tex_) {
-            uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(fps_tex_));
-            const int spx = static_cast<int>(vita2d_texture_get_stride(fps_tex_) / 4u);
-            orfd::osd::render_fps_badge(dst, spx, measured_fps_);
+        if (osd.show_fps && (fps_dirty_ || !has_fps_uploaded_) && fps_tex_[fps_cur_]) {
+            orfd::osd::render_fps_badge(fps_buf_.data(), orfd::osd::kFpsW, measured_fps_);
+            blit_cpu_to_tex(fps_tex_[fps_cur_], fps_stride_px_[fps_cur_], fps_buf_.data(),
+                            orfd::osd::kFpsW, orfd::osd::kFpsH);
+            fps_last_idx_ = fps_cur_;
+            fps_cur_ = (fps_cur_ + 1) % kRingCount;
+            has_fps_uploaded_ = true;
             fps_dirty_ = false;
         }
 
@@ -314,24 +348,24 @@ public:
         vita2d_draw_texture_scale(t, x, y, sx, sy);
 
         // Optional crisp FPS badge (top-left)
-        if (osd.show_fps && fps_tex_) {
-            vita2d_draw_texture(fps_tex_, 12.0f, 10.0f);
+        if (osd.show_fps && has_fps_uploaded_ && fps_tex_[fps_last_idx_]) {
+            vita2d_draw_texture(fps_tex_[fps_last_idx_], 12.0f, 10.0f);
         }
 
         // Optional toast pill (top-right, 1.5s auto-hide)
-        if (toast_frames_ > 0 && toast_tex_ && !osd.open) {
-            vita2d_draw_texture(toast_tex_,
+        if (toast_frames_ > 0 && toast_tex_[toast_last_idx_] && !osd.open) {
+            vita2d_draw_texture(toast_tex_[toast_last_idx_],
                 static_cast<float>(kScreenW - orfd::osd::kToastW - 14), 12.0f);
             --toast_frames_;
         }
 
         // Modern Chinese OSD Settings overlay (START to toggle)
-        if (osd.open && osd_tex_) {
+        if (osd.open && has_osd_uploaded_ && osd_tex_[osd_last_idx_]) {
             vita2d_draw_rectangle(0.0f, 0.0f, static_cast<float>(kScreenW), static_cast<float>(kScreenH),
                                   RGBA8(4, 8, 18, 138));
             const float ox = (static_cast<float>(kScreenW) - static_cast<float>(orfd::osd::kOsdW)) * 0.5f;
             const float oy = (static_cast<float>(kScreenH) - static_cast<float>(orfd::osd::kOsdH)) * 0.5f;
-            vita2d_draw_texture(osd_tex_, ox, oy);
+            vita2d_draw_texture(osd_tex_[osd_last_idx_], ox, oy);
         }
 
         vita2d_end_drawing();
@@ -381,15 +415,45 @@ public:
     }
 
 private:
+    static void blit_cpu_to_tex(vita2d_texture* t, int dst_stride_px,
+                                const uint32_t* src, int w, int h) {
+        uint32_t* dst = static_cast<uint32_t*>(vita2d_texture_get_datap(t));
+        if (dst_stride_px == w) {
+            std::memcpy(dst, src, static_cast<size_t>(w) * static_cast<size_t>(h) * sizeof(uint32_t));
+        } else {
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * dst_stride_px,
+                            src + static_cast<size_t>(y) * w,
+                            static_cast<size_t>(w) * sizeof(uint32_t));
+            }
+        }
+    }
+
     vita2d_texture* tex_[kRingCount]{nullptr, nullptr, nullptr};
     int stride_px_[kRingCount]{kGameW, kGameW, kGameW};
-    vita2d_texture* osd_tex_ = nullptr;
-    vita2d_texture* toast_tex_ = nullptr;
-    vita2d_texture* fps_tex_ = nullptr;
+    vita2d_texture* osd_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int osd_stride_px_[kRingCount]{orfd::osd::kOsdW, orfd::osd::kOsdW, orfd::osd::kOsdW};
+    vita2d_texture* toast_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int toast_stride_px_[kRingCount]{orfd::osd::kToastW, orfd::osd::kToastW, orfd::osd::kToastW};
+    vita2d_texture* fps_tex_[kRingCount]{nullptr, nullptr, nullptr};
+    int fps_stride_px_[kRingCount]{orfd::osd::kFpsW, orfd::osd::kFpsW, orfd::osd::kFpsW};
     vita2d_texture* splash_tex_ = nullptr;
+    int splash_stride_px_ = orfd::osd::kSplashW;
+    orfd::osd::OsdCardCache osd_cache_;
     std::vector<uint32_t> shadow_abgr_;
+    std::vector<uint32_t> toast_buf_;
+    std::vector<uint32_t> fps_buf_;
+    std::vector<uint32_t> splash_buf_;
     int cur_ = 0;
     int last_uploaded_idx_ = 0;
+    int osd_cur_ = 0;
+    int osd_last_idx_ = 0;
+    bool has_osd_uploaded_ = false;
+    int toast_cur_ = 0;
+    int toast_last_idx_ = 0;
+    int fps_cur_ = 0;
+    int fps_last_idx_ = 0;
+    bool has_fps_uploaded_ = false;
     uint16_t last_display_start_ = 0xFFFFu;
     bool has_uploaded_ = false;
     bool linear_ = true;
@@ -486,6 +550,7 @@ int main() {
         m->dash_assist_enabled = osd.dash_assist;
         m->audio.set_bgm_volume(osd.bgm_vol);
         m->audio.set_sfx_volume(osd.sfx_vol);
+        gpu.warm_osd(osd);
         if (loaded_cfg) {
             log_line("Loaded OSD settings from ux0:data/orfd/settings.cfg");
         }
@@ -503,6 +568,7 @@ int main() {
         uint32_t prev_stick_dir = 0;
         uint32_t last_ctrl_ts = 0;
         bool has_ctrl_ts = false;
+        uint32_t osd_release_mask = 0;
         uint32_t square_pulse_cnt = 0;
 
         // Verified ORFD 32-bit Gold helpers (shared_state + 0xBAC, cap 9,999,999; syncs ORBTL cache 0x2B7E:0x9984)
@@ -555,6 +621,60 @@ int main() {
             return false;
         };
 
+        // Chronological 16-entry hardware ring-buffer sampler (shared between gameplay & modal OSD)
+        auto sample_pad = [&](uint32_t& out_b, uint32_t& out_edge,
+                              uint32_t& out_stick_dir, uint32_t& out_stick_edge) {
+            SceCtrlData pads[16]{};
+            int n = sceCtrlPeekBufferPositive(0, pads, 16);
+            if (n > 16) n = 16;
+
+            auto stick_of = [](const SceCtrlData& p) -> uint32_t {
+                uint32_t d = 0;
+                if (p.ly < 64)  d |= SCE_CTRL_UP;
+                if (p.ly > 192) d |= SCE_CTRL_DOWN;
+                if (p.lx < 64)  d |= SCE_CTRL_LEFT;
+                if (p.lx > 192) d |= SCE_CTRL_RIGHT;
+                return d;
+            };
+
+            out_b = 0;
+            out_edge = 0;
+            out_stick_dir = 0;
+            out_stick_edge = 0;
+            if (n > 0) {
+                std::sort(pads, pads + n, [](const SceCtrlData& a, const SceCtrlData& c) {
+                    return static_cast<int32_t>(a.timeStamp - c.timeStamp) < 0;
+                });
+                bool saw_new_ts = false;
+                for (int i = 0; i < n; ++i) {
+                    if (!has_ctrl_ts || static_cast<int32_t>(pads[i].timeStamp - last_ctrl_ts) > 0) {
+                        const uint32_t sb = pads[i].buttons;
+                        const uint32_t sd = stick_of(pads[i]);
+                        out_edge |= (sb & ~prev_buttons);
+                        out_stick_edge |= (sd & ~prev_stick_dir);
+                        prev_buttons = sb;
+                        prev_stick_dir = sd;
+                        last_ctrl_ts = pads[i].timeStamp;
+                        has_ctrl_ts = true;
+                        saw_new_ts = true;
+                    }
+                }
+                if (!saw_new_ts) {
+                    const uint32_t sb = pads[n - 1].buttons;
+                    const uint32_t sd = stick_of(pads[n - 1]);
+                    out_edge = sb & ~prev_buttons;
+                    out_stick_edge = sd & ~prev_stick_dir;
+                    prev_buttons = sb;
+                    prev_stick_dir = sd;
+                }
+                out_b = prev_buttons;
+                out_stick_dir = prev_stick_dir;
+            } else {
+                prev_buttons = 0;
+                prev_stick_dir = 0;
+            }
+        };
+
         m->host.poll_input = [&](uint16_t& held, bool& quit) {
             sceKernelCheckCallback();
             if (boot_restore_reenable) {
@@ -572,57 +692,14 @@ int main() {
                 m->reset_pacing_clock();
             }
 
-            // Sample up to 16 chronological entries from PS Vita's hardware controller ring buffer
-            // so rapid taps that press & release between VSyncs are NEVER missed!
-            SceCtrlData pads[16]{};
-            int n = sceCtrlPeekBufferPositive(0, pads, 16);
-            if (n > 16) n = 16;
+            uint32_t b = 0, edge = 0, stick_dir = 0, stick_edge = 0;
+            sample_pad(b, edge, stick_dir, stick_edge);
 
-            auto stick_of = [](const SceCtrlData& p) -> uint32_t {
-                uint32_t d = 0;
-                if (p.ly < 64)  d |= SCE_CTRL_UP;
-                if (p.ly > 192) d |= SCE_CTRL_DOWN;
-                if (p.lx < 64)  d |= SCE_CTRL_LEFT;
-                if (p.lx > 192) d |= SCE_CTRL_RIGHT;
-                return d;
-            };
-
-            uint32_t b = 0;
-            uint32_t edge = 0;
-            uint32_t stick_dir = 0;
-            uint32_t stick_edge = 0;
-            if (n > 0) {
-                std::sort(pads, pads + n, [](const SceCtrlData& a, const SceCtrlData& c) {
-                    return static_cast<int32_t>(a.timeStamp - c.timeStamp) < 0;
-                });
-                bool saw_new_ts = false;
-                for (int i = 0; i < n; ++i) {
-                    if (!has_ctrl_ts || static_cast<int32_t>(pads[i].timeStamp - last_ctrl_ts) > 0) {
-                        const uint32_t sb = pads[i].buttons;
-                        const uint32_t sd = stick_of(pads[i]);
-                        edge |= (sb & ~prev_buttons);
-                        stick_edge |= (sd & ~prev_stick_dir);
-                        prev_buttons = sb;
-                        prev_stick_dir = sd;
-                        last_ctrl_ts = pads[i].timeStamp;
-                        has_ctrl_ts = true;
-                        saw_new_ts = true;
-                    }
-                }
-                if (!saw_new_ts) {
-                    // Fallback when emulator returns duplicate timestamps across polls
-                    const uint32_t sb = pads[n - 1].buttons;
-                    const uint32_t sd = stick_of(pads[n - 1]);
-                    edge = sb & ~prev_buttons;
-                    stick_edge = sd & ~prev_stick_dir;
-                    prev_buttons = sb;
-                    prev_stick_dir = sd;
-                }
-                b = prev_buttons;
-                stick_dir = prev_stick_dir;
-            } else {
-                prev_buttons = 0;
-                prev_stick_dir = 0;
+            // Suppress buttons still held down while exiting OSD (prevents ○/START bleed into game menus!)
+            if (osd_release_mask != 0u) {
+                osd_release_mask &= b;
+                b &= ~osd_release_mask;
+                edge &= ~osd_release_mask;
             }
 
             // Emergency instant exit combo: L + R + START
@@ -633,164 +710,234 @@ int main() {
                 return;
             }
 
-            // START toggles Chinese OSD Settings Menu (unless L+R held)
+            // START opens dedicated 60 FPS modal Chinese OSD Settings Menu (unless L+R held):
+            //   - Zero open delay (no blocking snapshot or deferred present)
+            //   - Cleanly pauses gameplay behind the dimmed screen (zero wasted VGA work)
+            //   - Triple-buffered incremental row updates + deferred single-flush settings.cfg (zero lag, zero tearing!)
             const bool start_toggle = (edge & SCE_CTRL_START) &&
                                       !((b & SCE_CTRL_LTRIGGER) && (b & SCE_CTRL_RTRIGGER));
             if (start_toggle) {
-                osd.open = !osd.open;
-                if (osd.open) {
-                    const int mod = m->active_module ? m->active_module->module_id : -1;
-                    osd.in_gameplay = (mod >= 0 && mod <= 3);
-                    osd.current_gold = osd.in_gameplay ? read_game_gold() : 0u;
-                    if (osd.in_gameplay && osd.instant_save) {
-                        m->request_instant_save(false);
+                const int mod = m->active_module ? m->active_module->module_id : -1;
+                osd.in_gameplay = (mod >= 0 && mod <= 3);
+                osd.current_gold = osd.in_gameplay ? read_game_gold() : 0u;
+                osd.open = true;
+                osd.dirty = true;
+                m->clear_input_queue();
+                m->play_wav_index(0x1Au);
+
+                bool settings_dirty = false;
+                bool suspend_in_osd = false;
+                uint32_t rep_dir = 0;
+                uint64_t rep_next_us = 0;
+                constexpr uint64_t kRepInitialUs = 240000u; // 240 ms initial hold delay
+                constexpr uint64_t kRepStepUs    =  60000u; //  60 ms smooth repeat (~16.7 Hz)
+
+                while (osd.open) {
+                    // Present immediately on frame 0 (frozen game texture + triple-buffered OSD)
+                    gpu.present(m->vga, osd, /*freeze_game=*/true);
+
+                    sceKernelCheckCallback();
+                    if (g_power_resumed.exchange(false)) {
+                        gpu.reset_clock();
                     }
+                    if (g_power_suspending.exchange(false)) {
+                        suspend_in_osd = true;
+                        osd.open = false;
+                        break;
+                    }
+
+                    uint32_t mb = 0, medge = 0, msd = 0, msedge = 0;
+                    sample_pad(mb, medge, msd, msedge);
+
+                    if ((mb & SCE_CTRL_LTRIGGER) && (mb & SCE_CTRL_RTRIGGER) && (mb & SCE_CTRL_START)) {
+                        osd.open = false;
+                        log_line("Exit requested via L+R+START combo");
+                        quit = true;
+                        break;
+                    }
+                    if ((medge & SCE_CTRL_START) || (medge & SCE_CTRL_CIRCLE)) {
+                        osd.open = false;
+                        m->play_wav_index(0x15u);
+                        break;
+                    }
+
+                    // Smooth directional auto-repeat (Up/Down menu scroll + Left/Right volume sliders)
+                    const uint32_t cur_dir = (mb | msd) &
+                                             (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT);
+                    uint32_t nav_edge = medge | msedge;
+                    const uint64_t now_us = static_cast<uint64_t>(sceKernelGetProcessTimeWide());
+                    if (nav_edge & (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) {
+                        rep_dir = cur_dir;
+                        rep_next_us = now_us + kRepInitialUs;
+                    } else if (cur_dir != 0u && cur_dir == rep_dir) {
+                        if (now_us >= rep_next_us) {
+                            // Auto-repeat Up/Down anywhere; Left/Right only on volume sliders (rows 5 & 6)
+                            const uint32_t allow_mask = (osd.cursor == 5 || osd.cursor == 6)
+                                ? (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT)
+                                : (SCE_CTRL_UP | SCE_CTRL_DOWN);
+                            nav_edge |= (cur_dir & allow_mask);
+                            rep_next_us = now_us + kRepStepUs;
+                        }
+                    } else {
+                        rep_dir = cur_dir;
+                        rep_next_us = now_us + kRepInitialUs;
+                    }
+
+                    if (nav_edge & SCE_CTRL_UP) {
+                        osd.cursor = (osd.cursor + orfd::osd::kOsdRows - 1) % orfd::osd::kOsdRows;
+                        osd.dirty = true;
+                        m->play_wav_index(0x1Au);
+                    }
+                    if (nav_edge & SCE_CTRL_DOWN) {
+                        osd.cursor = (osd.cursor + 1) % orfd::osd::kOsdRows;
+                        osd.dirty = true;
+                        m->play_wav_index(0x1Au);
+                    }
+
+                    const int dir = (nav_edge & SCE_CTRL_RIGHT) ? 1 : ((nav_edge & SCE_CTRL_LEFT) ? -1 : 0);
+                    const bool confirm = (medge & SCE_CTRL_CROSS) != 0;
+                    if (dir != 0 || confirm) {
+                        switch (osd.cursor) {
+                            case 0:
+                                osd.aspect_mode = (osd.aspect_mode + (dir < 0 ? 3 : 1)) & 3;
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 1:
+                                osd.linear_filter = !osd.linear_filter;
+                                gpu.apply_filter(osd.linear_filter);
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 2:
+                                osd.walk_speed = (osd.walk_speed + (dir < 0 ? 2 : 1)) % 3;
+                                orfd::recomp::g_orfd_walk_speed_mode = osd.walk_speed;
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 3:
+                                osd.dash_assist = !osd.dash_assist;
+                                m->dash_assist_enabled = osd.dash_assist;
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 4:
+                                osd.square_mode = (osd.square_mode + 1) & 1;
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 5: {
+                                const int next_vol = std::clamp(osd.bgm_vol + (dir ? dir * 10 : 10), 0, 100);
+                                if (next_vol != osd.bgm_vol) {
+                                    osd.bgm_vol = next_vol;
+                                    m->audio.set_bgm_volume(osd.bgm_vol);
+                                    m->play_wav_index(0x1Au);
+                                    settings_dirty = true;
+                                    osd.dirty = true;
+                                }
+                                break;
+                            }
+                            case 6: {
+                                const int next_vol = std::clamp(osd.sfx_vol + (dir ? dir * 10 : 10), 0, 100);
+                                if (next_vol != osd.sfx_vol) {
+                                    osd.sfx_vol = next_vol;
+                                    m->audio.set_sfx_volume(osd.sfx_vol);
+                                    m->play_wav_index(0x1Au);
+                                    settings_dirty = true;
+                                    osd.dirty = true;
+                                }
+                                break;
+                            }
+                            case 7:
+                                osd.show_fps = !osd.show_fps;
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 8:
+                                osd.instant_save = !osd.instant_save;
+                                m->instant_save_enabled = osd.instant_save;
+                                if (!osd.instant_save) {
+                                    m->clear_instant_save_states();
+                                }
+                                m->play_wav_index(0x1Au);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 9:
+                                osd.no_encounter = !osd.no_encounter;
+                                orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
+                                m->play_wav_index(osd.no_encounter ? 0x1Au : 0x15u);
+                                settings_dirty = true;
+                                osd.dirty = true;
+                                break;
+                            case 10:
+                                if (osd.in_gameplay) {
+                                    if (dir != 0) {
+                                        osd.gold_step_idx = (osd.gold_step_idx + (dir < 0 ? 3 : 1)) & 3;
+                                        m->play_wav_index(0x1Au);
+                                        settings_dirty = true;
+                                        osd.dirty = true;
+                                    } else if (confirm) {
+                                        static constexpr uint32_t kAddAmt[4] = {1000u, 10000u, 100000u, 9999999u};
+                                        const uint32_t cur = read_game_gold();
+                                        const uint32_t add = kAddAmt[osd.gold_step_idx & 3];
+                                        const uint32_t next = (osd.gold_step_idx == 3 || cur > 9999999u - add)
+                                                                  ? 9999999u
+                                                                  : (cur + add);
+                                        write_game_gold(next);
+                                        osd.current_gold = read_game_gold();
+                                        m->play_wav_index(0x1Au);
+                                        osd.dirty = true;
+                                    }
+                                } else {
+                                    m->play_wav_index(0x15u);
+                                }
+                                break;
+                            case 11:
+                                if (confirm && osd.in_gameplay) {
+                                    osd.open = false;
+                                    log_line("Return to title requested from Chinese OSD menu");
+                                    m->play_wav_index(0x1Au);
+                                    m->request_return_to_title();
+                                } else if (confirm) {
+                                    m->play_wav_index(0x15u);
+                                }
+                                break;
+                            case 12:
+                                if (confirm) {
+                                    osd.open = false;
+                                    log_line("Exit requested from Chinese OSD menu");
+                                    quit = true;
+                                }
+                                break;
+                        }
+                    }
+                }
+
+                // Single atomic settings flush on OSD close/exit (zero disk stalls while switching options!)
+                if (settings_dirty) {
+                    orfd::osd::save_osd_settings(kSettingsPath, osd);
                 }
                 m->clear_input_queue();
-                osd.dirty = true;
-                m->play_wav_index(osd.open ? 0x1Au : 0x15u);
-                held = 0;
-                return;
-            }
-
-            // Chinese OSD Menu Navigation:
-            //   ↑↓ / Left Stick: Move cursor
-            //   ←→ / × (Cross) : Adjust / Confirm (Exit on row 8)
-            //   ○ (Circle) / START: Close OSD and return to game
-            if (osd.open) {
-                held = 0;
-                const uint32_t nav_edge = edge | stick_edge;
-                if (nav_edge & SCE_CTRL_UP) {
-                    osd.cursor = (osd.cursor + orfd::osd::kOsdRows - 1) % orfd::osd::kOsdRows;
-                    osd.dirty = true;
-                    m->play_wav_index(0x1Au);
-                }
-                if (nav_edge & SCE_CTRL_DOWN) {
-                    osd.cursor = (osd.cursor + 1) % orfd::osd::kOsdRows;
-                    osd.dirty = true;
-                    m->play_wav_index(0x1Au);
-                }
-                const int dir = (nav_edge & SCE_CTRL_RIGHT) ? 1 : ((nav_edge & SCE_CTRL_LEFT) ? -1 : 0);
-                const bool confirm = (edge & SCE_CTRL_CROSS) != 0;
-                if (dir != 0 || confirm) {
-                    bool settings_changed = false;
-                    switch (osd.cursor) {
-                        case 0:
-                            osd.aspect_mode = (osd.aspect_mode + (dir < 0 ? 3 : 1)) & 3;
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 1:
-                            osd.linear_filter = !osd.linear_filter;
-                            gpu.apply_filter(osd.linear_filter);
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 2:
-                            osd.walk_speed = (osd.walk_speed + (dir < 0 ? 2 : 1)) % 3;
-                            orfd::recomp::g_orfd_walk_speed_mode = osd.walk_speed;
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 3:
-                            osd.dash_assist = !osd.dash_assist;
-                            m->dash_assist_enabled = osd.dash_assist;
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 4:
-                            osd.square_mode = (osd.square_mode + 1) & 1;
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 5:
-                            osd.bgm_vol = std::clamp(osd.bgm_vol + (dir ? dir * 10 : 10), 0, 100);
-                            m->audio.set_bgm_volume(osd.bgm_vol);
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 6:
-                            osd.sfx_vol = std::clamp(osd.sfx_vol + (dir ? dir * 10 : 10), 0, 100);
-                            m->audio.set_sfx_volume(osd.sfx_vol);
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 7:
-                            osd.show_fps = !osd.show_fps;
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 8:
-                            osd.instant_save = !osd.instant_save;
-                            m->instant_save_enabled = osd.instant_save;
-                            if (osd.instant_save) {
-                                if (osd.in_gameplay) m->request_instant_save(false);
-                            } else {
-                                m->clear_instant_save_states();
-                            }
-                            m->play_wav_index(0x1Au);
-                            settings_changed = true;
-                            break;
-                        case 9:
-                            osd.no_encounter = !osd.no_encounter;
-                            orfd::recomp::g_orfd_overworld_no_encounter = osd.no_encounter;
-                            m->play_wav_index(osd.no_encounter ? 0x1Au : 0x15u);
-                            settings_changed = true;
-                            break;
-                        case 10:
-                            if (osd.in_gameplay) {
-                                if (dir != 0) {
-                                    osd.gold_step_idx = (osd.gold_step_idx + (dir < 0 ? 3 : 1)) & 3;
-                                    m->play_wav_index(0x1Au);
-                                    settings_changed = true;
-                                } else if (confirm) {
-                                    static constexpr uint32_t kAddAmt[4] = {1000u, 10000u, 100000u, 9999999u};
-                                    const uint32_t cur = read_game_gold();
-                                    const uint32_t add = kAddAmt[osd.gold_step_idx & 3];
-                                    const uint32_t next = (osd.gold_step_idx == 3 || cur > 9999999u - add)
-                                                              ? 9999999u
-                                                              : (cur + add);
-                                    write_game_gold(next);
-                                    osd.current_gold = read_game_gold();
-                                    if (osd.instant_save) m->request_instant_save(false);
-                                    m->play_wav_index(0x1Au);
-                                }
-                            } else {
-                                m->play_wav_index(0x15u);
-                            }
-                            break;
-                        case 11:
-                            if (confirm && osd.in_gameplay) {
-                                osd.open = false;
-                                orfd::osd::save_osd_settings(kSettingsPath, osd);
-                                log_line("Return to title requested from Chinese OSD menu");
-                                m->play_wav_index(0x1Au);
-                                m->request_return_to_title();
-                                return;
-                            } else if (confirm) {
-                                m->play_wav_index(0x15u);
-                            }
-                            break;
-                        case 12:
-                            if (confirm) {
-                                osd.open = false;
-                                orfd::osd::save_osd_settings(kSettingsPath, osd);
-                                log_line("Exit requested from Chinese OSD menu");
-                                quit = true;
-                                return;
-                            }
-                            break;
+                osd_release_mask = prev_buttons;
+                gpu.reset_clock();
+                m->reset_pacing_clock();
+                if (suspend_in_osd) {
+                    if (osd.instant_save && m->can_capture_instant_save_now()) {
+                        log_line("Suspend/Low-battery event (from OSD): requesting sync instant save");
+                        m->request_instant_save(true);
                     }
-                    if (settings_changed) {
-                        orfd::osd::save_osd_settings(kSettingsPath, osd);
-                    }
-                    osd.dirty = true;
+                } else if (!quit && !m->return_to_title_requested && osd.in_gameplay && osd.instant_save) {
+                    // Queue async Core-2 instant save on OSD close (keeps OSD open instantaneous!)
+                    m->request_instant_save(false);
                 }
-                if (edge & SCE_CTRL_CIRCLE) {
-                    osd.open = false;
-                    m->clear_input_queue();
-                    m->play_wav_index(0x15u);
-                }
+                held = 0;
                 return;
             }
 

@@ -137,6 +137,18 @@ jobs:
               std::vector<uint32_t> osd(orfd::osd::kOsdW * orfd::osd::kOsdH, 0);
               orfd::osd::render_osd_card(osd.data(), orfd::osd::kOsdW, b);
               assert((osd[0] >> 24) == 0);
+              // Verify OsdCardCache triple-buffered dirty-row ring matches render_osd_card bit-for-bit
+              orfd::osd::OsdCardCache cache;
+              cache.init();
+              std::vector<uint32_t> ring[3];
+              for (int k = 0; k < 3; ++k) {
+                  ring[k].assign(orfd::osd::kOsdW * orfd::osd::kOsdH, 0);
+                  cache.render_to_ring(ring[k].data(), orfd::osd::kOsdW, k, a);
+              }
+              b.cursor = 5;
+              cache.render_to_ring(ring[1].data(), orfd::osd::kOsdW, 1, b);
+              orfd::osd::render_osd_card(osd.data(), orfd::osd::kOsdW, b);
+              assert(ring[1] == osd);
               std::vector<uint32_t> toast(orfd::osd::kToastW * orfd::osd::kToastH, 0);
               orfd::osd::render_toast_pill(toast.data(), orfd::osd::kToastW, "画面比例: 全屏拉伸");
               assert((toast[0] >> 24) == 0);
