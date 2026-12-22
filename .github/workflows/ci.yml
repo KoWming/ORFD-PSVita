@@ -1,0 +1,154 @@
+name: Clean-Room CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-room-checks:
+    name: Clean-Room Unit Tests & Compliance Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ python3
+
+      - name: Verify no commercial assets or private local paths exist in repository
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          forbidden_ext = (".dat", ".adp", ".sav", ".gem", ".cue", ".bin", ".mgc", ".zip", ".vpk")
+          forbidden_substr = ("/vol1/", "deepseek.harness")
+          bad_files, bad_paths = [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".work-data", ".tools", "build", "dist")]
+              for fn in files:
+                  full = os.path.join(root, fn)
+                  if fn.lower().endswith(forbidden_ext):
+                      bad_files.append(full)
+                  elif fn.lower().endswith((".md", ".sh", ".py", ".yml", ".yaml", ".txt", ".cmake", ".hpp", ".cpp")):
+                      text = open(full, "r", encoding="utf-8", errors="ignore").read()
+                      for s in forbidden_substr:
+                          if s in text and full != "./.github/workflows/ci.yml":
+                              bad_paths.append((full, s))
+          if bad_files:
+              print("ERROR: Forbidden commercial/binary files found in repo:", bad_files, file=sys.stderr)
+              sys.exit(1)
+          if bad_paths:
+              print("ERROR: Private local machine paths found in repo:", bad_paths, file=sys.stderr)
+              sys.exit(1)
+          print("OK: Repository contains zero commercial assets, VPKs, or private local paths.")
+          PY
+
+      - name: Check Python tools syntax
+        run: |
+          python3 -m py_compile \
+            recomp/tools/orfd_recomp.py \
+            recomp/tools/pack_audio.py \
+            recomp/tools/pack_livearea.py \
+            recomp/tools/gen_osd_font.py \
+            recomp/tests/verify_recomp.py
+
+      - name: Validate LiveArea 8-bit PNG assets & template.xml
+        run: |
+          python3 - <<'PY'
+          import struct, xml.etree.ElementTree as ET
+          specs = {
+              "recomp/platform/vita/sce_sys/icon0.png": (128, 128),
+              "recomp/platform/vita/sce_sys/livearea/contents/bg.png": (840, 500),
+              "recomp/platform/vita/sce_sys/livearea/contents/startup.png": (280, 158),
+          }
+          for path, (ew, eh) in specs.items():
+              with open(path, "rb") as f:
+                  sig = f.read(8)
+                  ihdr_len, ihdr_tag = struct.unpack(">I4s", f.read(8))
+                  w, h, bit_depth, color_type = struct.unpack(">IIBB", f.read(10))
+              assert sig == b"\x89PNG\r\n\x1a\n" and ihdr_tag == b"IHDR", f"Invalid PNG: {path}"
+              assert (w, h) == (ew, eh), f"{path}: expected {ew}x{eh}, got {w}x{h}"
+              assert bit_depth == 8 and color_type == 3, f"{path}: expected 8-bit indexed PNG, got depth={bit_depth} type={color_type}"
+              print(f"OK {path}: {w}x{h} 8-bit indexed")
+          ET.parse("recomp/platform/vita/sce_sys/livearea/contents/template.xml")
+          print("OK template.xml valid XML")
+          PY
+
+      - name: Build & run clean-room runtime, codec, and OSD unit tests
+        run: |
+          mkdir -p .work-data/tmp
+
+          # 1. CPU & VGA Mode 12h NEON/scalar unit tests
+          g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+            -Irecomp/runtime \
+            recomp/tests/cpu_vga_unit_test.cpp recomp/runtime/orfd_vga.cpp \
+            -o .work-data/tmp/cpu_vga_unit_test
+          .work-data/tmp/cpu_vga_unit_test
+
+          # 2. Clean-room GEM / CFONT / Canvas codec unit tests
+          g++ -O2 -std=c++17 -Wall -Wextra -Irecomp/codecs/include \
+            recomp/tests/gem_tests.cpp recomp/codecs/src/gem.cpp \
+            -o .work-data/tmp/gem_tests
+          .work-data/tmp/gem_tests
+
+          g++ -O2 -std=c++17 -Wall -Wextra -Irecomp/codecs/include \
+            recomp/tests/font_tests.cpp recomp/codecs/src/font.cpp \
+            -o .work-data/tmp/font_tests
+          .work-data/tmp/font_tests
+
+          g++ -O2 -std=c++17 -Wall -Wextra -Irecomp/codecs/include \
+            recomp/tests/canvas_tests.cpp recomp/codecs/src/canvas.cpp recomp/codecs/src/gem.cpp \
+            -o .work-data/tmp/canvas_tests
+          .work-data/tmp/canvas_tests
+
+          # 3. Chinese OSD SDF renderer & settings persistence round-trip test
+          cat <<'CPP' > .work-data/tmp/test_osd.cpp
+          #include "osd_ui.hpp"
+          #include <cassert>
+          #include <cstdio>
+          #include <vector>
+          int main() {
+              const char* p = ".work-data/tmp/ci_settings.cfg";
+              std::remove(p);
+              orfd::osd::OsdState a{};
+              assert(!orfd::osd::load_osd_settings(p, a));
+              a.aspect_mode = 2; a.linear_filter = false; a.walk_speed = 1;
+              a.dash_assist = false; a.square_mode = 1;
+              a.bgm_vol = 70; a.sfx_vol = 50; a.show_fps = true; a.gold_step_idx = 3;
+              assert(orfd::osd::save_osd_settings(p, a));
+              orfd::osd::OsdState b{};
+              assert(orfd::osd::load_osd_settings(p, b));
+              assert(b.aspect_mode == 2 && !b.linear_filter && b.walk_speed == 1);
+              assert(!b.dash_assist && b.square_mode == 1 && b.bgm_vol == 70);
+              assert(b.sfx_vol == 50 && b.show_fps && b.gold_step_idx == 3);
+
+              // Verify SDF rounded renderers run cleanly with transparent outer corners
+              std::vector<uint32_t> osd(orfd::osd::kOsdW * orfd::osd::kOsdH, 0);
+              orfd::osd::render_osd_card(osd.data(), orfd::osd::kOsdW, b);
+              assert((osd[0] >> 24) == 0);
+              std::vector<uint32_t> toast(orfd::osd::kToastW * orfd::osd::kToastH, 0);
+              orfd::osd::render_toast_pill(toast.data(), orfd::osd::kToastW, "画面比例: 全屏拉伸");
+              assert((toast[0] >> 24) == 0);
+              std::vector<uint32_t> fps(orfd::osd::kFpsW * orfd::osd::kFpsH, 0);
+              orfd::osd::render_fps_badge(fps.data(), orfd::osd::kFpsW, 60.0f);
+              assert((fps[0] >> 24) == 0);
+              std::vector<uint32_t> splash(orfd::osd::kSplashW * orfd::osd::kSplashH, 0);
+              orfd::osd::render_boot_splash(splash.data(), orfd::osd::kSplashW, "正在加载游戏资源...");
+              assert((splash[0] >> 24) == 0);
+              std::printf("PASS: osd_settings_and_sdf_render\n");
+              return 0;
+          }
+          CPP
+          g++ -O2 -std=c++17 -Wall -Wextra \
+            -Irecomp/platform/vita \
+            .work-data/tmp/test_osd.cpp -lm \
+            -o .work-data/tmp/test_osd
+          .work-data/tmp/test_osd

@@ -1,0 +1,350 @@
+name: Build and Release PS Vita VPK
+
+# Triggers automatically when:
+#   1. A version tag like v1.0.0 is pushed
+#   2. The root VERSION file is updated on main/master
+#   3. Manually dispatched via GitHub Actions UI
+#
+# Compliance notice:
+#   - Original commercial .DAT files are NEVER stored in this repository and
+#     NEVER bundled inside the published VPK.
+#   - The static recompiler (recomp/tools/orfd_recomp.py) needs the 7 original
+#     DOS .DAT executables strictly at compile time inside the ephemeral runner.
+#   - Supply them privately using ONE of the following options:
+#       (A) Self-hosted runner env/var: ORFD_DAT_DIR=/path/to/legal/dat/files
+#       (B) Repository secret: ORFD_DAT_BUNDLE_URL (private zip/tar.gz URL)
+#           + optional ORFD_DAT_BUNDLE_TOKEN / ORFD_DAT_BUNDLE_SHA256
+#       (C) 4-part private secrets: ORFD_DAT_LZMA_B64_1 .. ORFD_DAT_LZMA_B64_4
+#           (LZMA zip of the 7 .DAT files ~125 KB -> ~170 KB base64)
+#   - The resulting release asset is a 100% clean-room VPK named:
+#       ORFD_RECOMP-v<VERSION>.vpk (+ .sha256)
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+      - master
+    paths:
+      - 'VERSION'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (e.g. 1.0.1, leave empty to read VERSION)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-vpk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Versioned PS Vita VPK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & Vita APP_VER
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          event = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          inp = os.environ.get("INPUT_VERSION", "").strip()
+
+          if event == "workflow_dispatch" and inp:
+              raw = inp.lstrip("vV")
+          elif ref_type == "tag" and ref_name.startswith(("v", "V")):
+              raw = ref_name[1:]
+          else:
+              with open("VERSION", "r", encoding="utf-8") as f:
+                  raw = f.read().strip().lstrip("vV")
+
+          if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?(?:[-+._a-zA-Z0-9]*)?", raw):
+              print(f"ERROR: Invalid version string: {raw!r}", file=sys.stderr)
+              sys.exit(1)
+
+          m = re.match(r"^(\d+)\.(\d+)", raw)
+          app_ver = f"{min(99, int(m.group(1))):02d}.{min(99, int(m.group(2))):02d}"
+          tag = f"v{raw}"
+          vpk_name = f"ORFD_RECOMP-{tag}.vpk"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"raw_version={raw}\n")
+              out.write(f"release_tag={tag}\n")
+              out.write(f"app_ver={app_ver}\n")
+              out.write(f"vpk_name={vpk_name}\n")
+          print(f"Resolved release: tag={tag}, app_ver={app_ver}, vpk={vpk_name}")
+          PY
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl tar bzip2 xz-utils unzip zip
+
+      - name: Provide compile-time .DAT executables (private, ephemeral)
+        env:
+          ORFD_DAT_DIR_ENV: ${{ vars.ORFD_DAT_DIR }}
+          ORFD_DAT_BUNDLE_URL: ${{ secrets.ORFD_DAT_BUNDLE_URL }}
+          ORFD_DAT_BUNDLE_TOKEN: ${{ secrets.ORFD_DAT_BUNDLE_TOKEN }}
+          ORFD_DAT_BUNDLE_SHA256: ${{ secrets.ORFD_DAT_BUNDLE_SHA256 }}
+          B64_1: ${{ secrets.ORFD_DAT_LZMA_B64_1 }}
+          B64_2: ${{ secrets.ORFD_DAT_LZMA_B64_2 }}
+          B64_3: ${{ secrets.ORFD_DAT_LZMA_B64_3 }}
+          B64_4: ${{ secrets.ORFD_DAT_LZMA_B64_4 }}
+        run: |
+          set -euo pipefail
+          REF_DIR=".work-data/recomp/ref-data"
+          mkdir -p "$REF_DIR" .work-data/tmp
+          REQ_FILES=(OPENING.DAT ORTITLE.DAT ENDING.DAT ORFIELD.DAT ORBTL.DAT SFIGHT.DAT NEKORUN.DAT)
+
+          if [[ -n "${ORFD_DAT_DIR_ENV:-}" && -d "$ORFD_DAT_DIR_ENV" ]]; then
+            echo "Loading compile-time .DAT files from ORFD_DAT_DIR..."
+            for fn in "${REQ_FILES[@]}"; do
+              cp -f "$ORFD_DAT_DIR_ENV/$fn" "$REF_DIR/$fn"
+            done
+          elif [[ -n "${ORFD_DAT_BUNDLE_URL:-}" ]]; then
+            echo "Downloading private compile-time .DAT bundle..."
+            BUNDLE=".work-data/tmp/dat_bundle"
+            if [[ -n "${ORFD_DAT_BUNDLE_TOKEN:-}" ]]; then
+              curl -fsSL -H "Authorization: Bearer $ORFD_DAT_BUNDLE_TOKEN" "$ORFD_DAT_BUNDLE_URL" -o "$BUNDLE"
+            else
+              curl -fsSL "$ORFD_DAT_BUNDLE_URL" -o "$BUNDLE"
+            fi
+            if [[ -n "${ORFD_DAT_BUNDLE_SHA256:-}" ]]; then
+              echo "${ORFD_DAT_BUNDLE_SHA256}  $BUNDLE" | sha256sum -c -
+            fi
+            python3 - "$BUNDLE" "$REF_DIR" <<'PY'
+          import os, sys, tarfile, zipfile
+          bundle, out_dir = sys.argv[1], sys.argv[2]
+          want = {"OPENING.DAT","ORTITLE.DAT","ENDING.DAT","ORFIELD.DAT","ORBTL.DAT","SFIGHT.DAT","NEKORUN.DAT"}
+          if zipfile.is_zipfile(bundle):
+              with zipfile.ZipFile(bundle) as z:
+                  for info in z.infolist():
+                      base = os.path.basename(info.filename).upper()
+                      if base in want:
+                          with open(os.path.join(out_dir, base), "wb") as f:
+                              f.write(z.read(info))
+          else:
+              with tarfile.open(bundle) as t:
+                  for m in t.getmembers():
+                      base = os.path.basename(m.name).upper()
+                      if m.isfile() and base in want:
+                          with open(os.path.join(out_dir, base), "wb") as f:
+                              f.write(t.extractfile(m).read())
+          PY
+            rm -f "$BUNDLE"
+          elif [[ -n "${B64_1:-}" ]]; then
+            echo "Decoding 4-part private ORFD_DAT_LZMA_B64 secrets..."
+            printf '%s%s%s%s' "$B64_1" "$B64_2" "$B64_3" "$B64_4" | base64 -d > .work-data/tmp/dat_lzma.zip
+            python3 - "$REF_DIR" <<'PY'
+          import os, sys, zipfile
+          out_dir = sys.argv[1]
+          want = {"OPENING.DAT","ORTITLE.DAT","ENDING.DAT","ORFIELD.DAT","ORBTL.DAT","SFIGHT.DAT","NEKORUN.DAT"}
+          with zipfile.ZipFile(".work-data/tmp/dat_lzma.zip") as z:
+              for info in z.infolist():
+                  base = os.path.basename(info.filename).upper()
+                  if base in want:
+                      with open(os.path.join(out_dir, base), "wb") as f:
+                          f.write(z.read(info))
+          PY
+            rm -f .work-data/tmp/dat_lzma.zip
+          else
+            echo "::error::No private compile-time .DAT source configured."
+            echo "Please configure ONE of: vars.ORFD_DAT_DIR (self-hosted), secrets.ORFD_DAT_BUNDLE_URL, or secrets.ORFD_DAT_LZMA_B64_1..4."
+            echo "NOTE: Original game .DAT files are only used ephemerally during static recompilation and are NEVER bundled into the released VPK."
+            exit 1
+          fi
+
+          for fn in "${REQ_FILES[@]}"; do
+            [[ -s "$REF_DIR/$fn" ]] || { echo "::error::Missing required compile-time file: $fn"; exit 1; }
+          done
+          echo "OK: All 7 compile-time .DAT executables verified present."
+
+      - name: Lift all 7 modules (static recompilation)
+        run: |
+          REF_DIR="$PWD/.work-data/recomp/ref-data"
+          GEN_DIR="$PWD/.work-data/recomp/gen"
+          SEEDS_DIR="$PWD/.work-data/recomp/seeds"
+          mkdir -p "$GEN_DIR" "$SEEDS_DIR"
+
+          for spec in \
+            "OPENING:8:OPENING.DAT" \
+            "ORTITLE:6:ORTITLE.DAT" \
+            "ENDING:9:ENDING.DAT" \
+            "ORFIELD:0:ORFIELD.DAT" \
+            "ORBTL:1:ORBTL.DAT" \
+            "SFIGHT:2:SFIGHT.DAT" \
+            "NEKORUN:3:NEKORUN.DAT"; do
+            IFS=: read -r name id fn <<< "$spec"
+            seed_arg=()
+            if [[ -f "$SEEDS_DIR/${name,,}.txt" ]]; then
+              seed_arg=(--seeds "$SEEDS_DIR/${name,,}.txt")
+            fi
+            hot_arg=()
+            if [[ "$name" == "ORFIELD" ]]; then
+              hot_arg=(--hot-output "$GEN_DIR/mod_${name,,}_hot.cpp" --hot-segs "1000,126e,1278,1299,135b,15b5,1f05")
+            elif [[ "$name" == "ORBTL" ]]; then
+              hot_arg=(--hot-output "$GEN_DIR/mod_${name,,}_hot.cpp" --hot-segs "1000")
+            fi
+            python3 recomp/tools/orfd_recomp.py \
+              --input "$REF_DIR/$fn" --name "$name" --id "$id" --dat-name "$fn" \
+              --output "$GEN_DIR/mod_${name,,}.cpp" "${hot_arg[@]}" "${seed_arg[@]}"
+          done
+
+      - name: Build versioned clean-room PS Vita VPK in official VitaSDK container
+        env:
+          APP_VER: ${{ steps.ver.outputs.app_ver }}
+          VPK_NAME: ${{ steps.ver.outputs.vpk_name }}
+        run: |
+          set -euo pipefail
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e APP_VER="${APP_VER}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            vitasdk/vitasdk:latest \
+            sh -euxc '
+              if ! command -v cmake >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+                if command -v apk >/dev/null 2>&1; then
+                  apk add --no-cache bash cmake make python3 git curl xz tar
+                elif command -v apt-get >/dev/null 2>&1; then
+                  apt-get update && apt-get install -y --no-install-recommends cmake make python3 git curl xz-utils
+                fi
+              fi
+
+              export VITASDK="${VITASDK:-/usr/local/vitasdk}"
+              export PATH="$VITASDK/bin:$PATH"
+
+              if [ ! -f "$VITASDK/arm-vita-eabi/include/vita2d.h" ]; then
+                if command -v vdpm >/dev/null 2>&1; then
+                  vdpm zlib libpng libjpeg-turbo freetype vita2d
+                else
+                  git clone --depth=1 https://github.com/vitasdk/vdpm /tmp/vdpm
+                  (cd /tmp/vdpm && ./vdpm zlib libpng libjpeg-turbo freetype vita2d)
+                fi
+              fi
+
+              cmake -S recomp -B build/recomp-vita \
+                -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DORFD_BUILD_VITA=ON \
+                -DORFD_USE_CLEAN_OUTER_MODULES=ON \
+                -DORFD_APP_VER="$APP_VER" \
+                -DORFD_GEN_DIR="/work/.work-data/recomp/gen"
+              cmake --build build/recomp-vita -j"$(nproc)"
+              chown -R "${HOST_UID}:${HOST_GID}" build/recomp-vita || true
+            '
+          mkdir -p dist
+          cp -f build/recomp-vita/ORFD_RECOMP.vpk "dist/${VPK_NAME}"
+          (cd dist && sha256sum "${VPK_NAME}" > "${VPK_NAME}.sha256")
+          cat "dist/${VPK_NAME}.sha256"
+
+      - name: Audit VPK compliance, param.sfo title/version, and LiveArea PNGs
+        env:
+          VPK_PATH: dist/${{ steps.ver.outputs.vpk_name }}
+          EXPECT_APP_VER: ${{ steps.ver.outputs.app_ver }}
+        run: |
+          python3 - <<'PY'
+          import io, os, struct, sys, zipfile
+
+          vpk = os.environ["VPK_PATH"]
+          expect_ver = os.environ["EXPECT_APP_VER"]
+          expect_title = "天晴传·伏龙之章"
+
+          def parse_sfo(data: bytes) -> dict:
+              magic, _, key_off, data_off, count = struct.unpack_from("<4sIIII", data, 0)
+              assert magic == b"\x00PSF", f"Bad SFO magic: {magic!r}"
+              out = {}
+              for i in range(count):
+                  k_off, fmt, d_len, _, v_off = struct.unpack_from("<HHIII", data, 20 + i * 16)
+                  kend = data.index(b"\x00", key_off + k_off)
+                  key = data[key_off + k_off:kend].decode("ascii")
+                  raw = data[data_off + v_off:data_off + v_off + d_len]
+                  if fmt == 0x0204:
+                      out[key] = raw.rstrip(b"\x00").decode("utf-8")
+                  elif fmt == 0x0404:
+                      out[key] = struct.unpack_from("<I", raw, 0)[0]
+              return out
+
+          with zipfile.ZipFile(vpk) as z:
+              names = z.namelist()
+              bad = [
+                  n for n in names
+                  if n != "eboot.bin" and n.upper().endswith((".DAT", ".ADP", ".SAV", ".GEM", ".BIN", ".CUE", ".ZIP"))
+              ]
+              assert not bad, f"Commercial assets detected in public VPK: {bad}"
+              sfo = parse_sfo(z.read("sce_sys/param.sfo"))
+              assert sfo.get("TITLE") == expect_title, f"TITLE mismatch: {sfo.get('TITLE')!r}"
+              assert sfo.get("STITLE") == expect_title, f"STITLE mismatch: {sfo.get('STITLE')!r}"
+              assert sfo.get("APP_VER") == expect_ver, f"APP_VER mismatch: {sfo.get('APP_VER')!r} != {expect_ver!r}"
+              for path, (ew, eh) in {
+                  "sce_sys/icon0.png": (128, 128),
+                  "sce_sys/livearea/contents/bg.png": (840, 500),
+                  "sce_sys/livearea/contents/startup.png": (280, 158),
+              }.items():
+                  data = z.read(path)
+                  sig = data[:8]
+                  w, h, bd, ct = struct.unpack_from(">IIBB", data, 16)
+                  assert sig == b"\x89PNG\r\n\x1a\n" and (w, h) == (ew, eh) and bd == 8 and ct == 3, (
+                      f"Invalid LiveArea PNG {path}: {w}x{h} bd={bd} ct={ct}"
+                  )
+              print(f"AUDIT PASS: {vpk} ({os.path.getsize(vpk)/1048576:.2f} MB), TITLE={expect_title}, APP_VER={expect_ver}, entries={len(names)}")
+          PY
+
+      - name: Cleanup ephemeral compile-time .DAT and generated sources
+        if: always()
+        run: |
+          rm -rf .work-data/recomp/ref-data .work-data/recomp/gen .work-data/tmp
+
+      - name: Upload versioned VPK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.vpk_name }}
+          path: |
+            dist/${{ steps.ver.outputs.vpk_name }}
+            dist/${{ steps.ver.outputs.vpk_name }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: 天晴传·伏龙之章 PS Vita ${{ steps.ver.outputs.release_tag }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          body: |
+            ## 天晴传·伏龙之章 PS Vita 原生移植版 (`${{ steps.ver.outputs.release_tag }}`)
+
+            - **安装包**：`${{ steps.ver.outputs.vpk_name }}`（不含任何原游戏商业资源）
+            - **SHA-256 校验**：见 `${{ steps.ver.outputs.vpk_name }}.sha256`
+            - **安装说明**：安装 VPK 后，请将您合法持有的原版游戏数据（`OR.DAT`、`*.DAT` 及可选 `ORFD_BGM.ADP` / `ORFD.cue`+`ORFD.bin`）自行放入 `ux0:data/orfd/`。
+
+            > 开源与版权声明：本项目净室移植源码依据 **GNU GPL-3.0** 开源；原游戏《天晴传·伏龙之章》（Appare-den: Fukuryuu no Shou）版权归 **TGL (Technical Group Laboratory)** 所有。本发行包仅包含开源净室移植运行时与自制 LiveArea 图标，严禁任何商业用途与商业资源再分发。本项目由 **AI 辅助移植**。
+          files: |
+            dist/${{ steps.ver.outputs.vpk_name }}
+            dist/${{ steps.ver.outputs.vpk_name }}.sha256

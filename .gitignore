@@ -1,0 +1,52 @@
+# Local build outputs, release artifacts, caches, and private/reference working data
+/build/
+/dist/
+/.tools/
+/.work-data/
+
+# Local-only workspace config, agent rules, and archived/legacy development files
+/AGENTS.md
+/env.sh
+/docs/archive/
+/docs/reference/
+/docs/STORAGE.zh-CN.md
+/native/
+/scripts/legacy/
+/scripts/build-local-test-vpk.sh
+
+# Original commercial game archives & data (MUST NEVER be committed)
+/ORFD.zip
+/ORFD.mgc
+/ORFD插件.zip
+*.DAT
+*.dat
+*.ADP
+*.adp
+*.SAV
+*.sav
+*.GEM
+*.gem
+*.CUE
+*.cue
+*.BIN
+*.bin
+
+# Compiled packages, toolchain outputs & OS/editor junk
+*.vpk
+*.vpk.sha256
+*.elf
+*.velf
+*.self
+*.sfo
+*.log
+*.tmp
+*.swp
+*~
+__pycache__/
+*.pyc
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

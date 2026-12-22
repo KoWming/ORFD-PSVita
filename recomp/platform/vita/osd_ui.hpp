@@ -1,0 +1,796 @@
+#pragma once
+// Clean-room Chinese OSD Menu, Toast Pill, FPS Badge, and Boot Splash RGBA8888 renderer.
+// Platform-independent (draws into any A8B8G8R8 pixel buffer, zero runtime font file I/O).
+#include "osd_font_zh.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace orfd::osd {
+
+struct OsdState {
+    bool open = false;
+    int cursor = 0;          // 0..9
+    int aspect_mode = 0;     // 0=16:10, 1=4:3, 2=Full, 3=1:1
+    bool linear_filter = true;
+    int walk_speed = 0;      // 0=Normal, 1=Fast 2x, 2=Turbo 60Hz
+    bool dash_assist = true; // L-key dash
+    int square_mode = 0;     // 0=Dialogue Fast-Forward (15Hz Z pulse), 1=Toggle 2x Walk Speed
+    int bgm_vol = 100;       // 0..100
+    int sfx_vol = 100;       // 0..100
+    bool show_fps = false;
+    int gold_step_idx = 1;   // 0=+1000, 1=+10000, 2=+100000, 3=加满 999万
+    uint32_t current_gold = 0;
+    bool in_gameplay = false;
+    bool dirty = true;
+};
+
+static constexpr int kOsdRows = 10;
+static constexpr int kOsdW = 580;
+static constexpr int kOsdH = 460;
+static constexpr int kToastW = 280;
+static constexpr int kToastH = 38;
+static constexpr int kFpsW = 116;
+static constexpr int kFpsH = 30;
+static constexpr int kSplashW = 460;
+static constexpr int kSplashH = 160;
+
+// Pack R,G,B,A into PS Vita A8B8G8R8 (little-endian RGBA8)
+inline constexpr uint32_t rgba8(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
+    return (static_cast<uint32_t>(a) << 24) |
+           (static_cast<uint32_t>(b) << 16) |
+           (static_cast<uint32_t>(g) << 8)  |
+           static_cast<uint32_t>(r);
+}
+
+inline uint32_t alpha_blend(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (sa == 0) return dst;
+    if (sa == 255) return rgba8(sr, sg, sb, 255);
+    const uint32_t da = (dst >> 24) & 0xFFu;
+    if (da == 0) return rgba8(sr, sg, sb, sa);
+    const uint32_t dr = dst & 0xFFu;
+    const uint32_t dg = (dst >> 8) & 0xFFu;
+    const uint32_t db = (dst >> 16) & 0xFFu;
+    const uint32_t inv = 255u - sa;
+    const uint32_t oa = sa * 255u + da * inv;
+    const uint32_t out_a = (oa + 127u) / 255u;
+    if (out_a == 0) return 0;
+    const uint32_t half = oa >> 1;
+    const uint32_t or_ = (sr * sa * 255u + dr * da * inv + half) / oa;
+    const uint32_t og_ = (sg * sa * 255u + dg * da * inv + half) / oa;
+    const uint32_t ob_ = (sb * sa * 255u + db * da * inv + half) / oa;
+    return rgba8(static_cast<uint8_t>(std::min(255u, or_)),
+                 static_cast<uint8_t>(std::min(255u, og_)),
+                 static_cast<uint8_t>(std::min(255u, ob_)),
+                 static_cast<uint8_t>(std::min(255u, out_a)));
+}
+
+// Signed distance to a rounded rectangle [x0, x0+rw) x [y0, y0+rh) with corner radius rad.
+// Pixel center is (px, py) = (x + 0.5f, y + 0.5f); d < 0 inside, d == 0 exact border.
+inline float sd_round_box(float px, float py, float x0, float y0, float rw, float rh, float rad) {
+    const float r = std::min(rad, std::min(rw, rh) * 0.5f);
+    const float cx = x0 + rw * 0.5f;
+    const float cy = y0 + rh * 0.5f;
+    const float hx = rw * 0.5f - r;
+    const float hy = rh * 0.5f - r;
+    const float qx = std::fabs(px - cx) - hx;
+    const float qy = std::fabs(py - cy) - hy;
+    const float ox = std::max(qx, 0.0f);
+    const float oy = std::max(qy, 0.0f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+struct Canvas {
+    uint32_t* px = nullptr;
+    int w = 0;
+    int h = 0;
+    int stride_px = 0;
+
+    void clear(uint32_t color = 0) {
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = px + y * stride_px;
+            for (int x = 0; x < w; ++x) row[x] = color;
+        }
+    }
+
+    void blend_pixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x < 0 || x >= w || y < 0 || y >= h || a == 0) return;
+        uint32_t& dst = px[y * stride_px + x];
+        dst = alpha_blend(dst, r, g, b, a);
+    }
+
+    void fill_rect(int x0, int y0, int rw, int rh, uint32_t color) {
+        const uint8_t r = static_cast<uint8_t>(color & 0xFFu);
+        const uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((color >> 16) & 0xFFu);
+        const uint8_t a = static_cast<uint8_t>((color >> 24) & 0xFFu);
+        const int xa = std::max(0, x0), xb = std::min(w, x0 + rw);
+        const int ya = std::max(0, y0), yb = std::min(h, y0 + rh);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            if (a == 255) {
+                for (int x = xa; x < xb; ++x) row[x] = color;
+            } else {
+                for (int x = xa; x < xb; ++x) row[x] = alpha_blend(row[x], r, g, b, a);
+            }
+        }
+    }
+
+    // Soft feathered drop shadow matching exact SDF rounded box
+    void draw_round_shadow(float x0, float y0, float rw, float rh, float rad, float blur, uint8_t max_a) {
+        const int pad = static_cast<int>(std::ceil(blur)) + 1;
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)) - pad);
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)) + pad);
+        const int ya = std::max(0, static_cast<int>(std::floor(y0)) - pad);
+        const int yb = std::min(h, static_cast<int>(std::ceil(y0 + rh)) + pad);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = xa; x < xb; ++x) {
+                const float d = sd_round_box(static_cast<float>(x) + 0.5f, fy, x0, y0, rw, rh, rad);
+                if (d >= blur) continue;
+                float t = (d <= 0.0f) ? 1.0f : (1.0f - d / blur);
+                t = t * t * (3.0f - 2.0f * t); // smoothstep falloff
+                const uint8_t a = static_cast<uint8_t>(t * static_cast<float>(max_a) + 0.5f);
+                if (a > 0) row[x] = alpha_blend(row[x], 4, 6, 12, a);
+            }
+        }
+    }
+
+    // Anti-aliased SDF rounded rectangle fill (solid or vertical gradient + optional fabric weave)
+    void fill_round_rect_grad(float x0, float y0, float rw, float rh, float rad,
+                              uint8_t r0, uint8_t g0, uint8_t b0,
+                              uint8_t r1, uint8_t g1, uint8_t b1,
+                              uint8_t alpha, bool weave = false) {
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)) - 1);
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)) + 1);
+        const int ya = std::max(0, static_cast<int>(std::floor(y0)) - 1);
+        const int yb = std::min(h, static_cast<int>(std::ceil(y0 + rh)) + 1);
+        const float inv_h = 1.0f / std::max(1.0f, rh - 1.0f);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = std::clamp((fy - y0) * inv_h, 0.0f, 1.0f);
+            const int br = static_cast<int>(r0 + (static_cast<float>(r1) - static_cast<float>(r0)) * ty + 0.5f);
+            const int bg = static_cast<int>(g0 + (static_cast<float>(g1) - static_cast<float>(g0)) * ty + 0.5f);
+            const int bb = static_cast<int>(b0 + (static_cast<float>(b1) - static_cast<float>(b0)) * ty + 0.5f);
+            for (int x = xa; x < xb; ++x) {
+                const float d = sd_round_box(static_cast<float>(x) + 0.5f, fy, x0, y0, rw, rh, rad);
+                const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+                int cr = br, cg = bg, cb = bb;
+                if (weave) {
+                    // Subtle traditional Japanese indigo woven-cloth micro-texture (echoes ORFD original menus)
+                    const int pat = ((x + y) & 3) == 0 ? 4 : (((x - y) & 3) == 0 ? -3 : 0);
+                    cr = std::clamp(cr + pat, 0, 255);
+                    cg = std::clamp(cg + pat, 0, 255);
+                    cb = std::clamp(cb + pat + (pat > 0 ? 2 : 0), 0, 255);
+                }
+                const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(alpha) + 0.5f);
+                if (eff_a > 0) {
+                    row[x] = alpha_blend(row[x], static_cast<uint8_t>(cr),
+                                         static_cast<uint8_t>(cg), static_cast<uint8_t>(cb), eff_a);
+                }
+            }
+        }
+    }
+
+    void fill_round_rect(float x0, float y0, float rw, float rh, float rad, uint32_t color) {
+        const uint8_t r = static_cast<uint8_t>(color & 0xFFu);
+        const uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((color >> 16) & 0xFFu);
+        const uint8_t a = static_cast<uint8_t>((color >> 24) & 0xFFu);
+        fill_round_rect_grad(x0, y0, rw, rh, rad, r, g, b, r, g, b, a, false);
+    }
+
+    // Concentric anti-aliased SDF rounded border strictly inside [x0, x0+rw) x [y0, y0+rh)
+    // Band spans SDF d in [-(inset + thick), -inset], 100% aligned with fill_round_rect_grad!
+    void stroke_round_rect_grad(float x0, float y0, float rw, float rh, float rad,
+                                float inset, float thick,
+                                uint8_t r0, uint8_t g0, uint8_t b0,
+                                uint8_t r1, uint8_t g1, uint8_t b1, uint8_t alpha) {
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)) - 1);
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)) + 1);
+        const int ya = std::max(0, static_cast<int>(std::floor(y0)) - 1);
+        const int yb = std::min(h, static_cast<int>(std::ceil(y0 + rh)) + 1);
+        const float inv_h = 1.0f / std::max(1.0f, rh - 1.0f);
+        const float d_out = -inset;
+        const float d_in  = -(inset + thick);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = std::clamp((fy - y0) * inv_h, 0.0f, 1.0f);
+            const uint8_t cr = static_cast<uint8_t>(r0 + (static_cast<float>(r1) - static_cast<float>(r0)) * ty + 0.5f);
+            const uint8_t cg = static_cast<uint8_t>(g0 + (static_cast<float>(g1) - static_cast<float>(g0)) * ty + 0.5f);
+            const uint8_t cb = static_cast<uint8_t>(b0 + (static_cast<float>(b1) - static_cast<float>(b0)) * ty + 0.5f);
+            for (int x = xa; x < xb; ++x) {
+                const float d = sd_round_box(static_cast<float>(x) + 0.5f, fy, x0, y0, rw, rh, rad);
+                const float band_d = std::max(d - d_out, d_in - d);
+                const float cov = std::clamp(0.5f - band_d, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+                const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(alpha) + 0.5f);
+                if (eff_a > 0) row[x] = alpha_blend(row[x], cr, cg, cb, eff_a);
+            }
+        }
+    }
+
+    void stroke_round_rect(float x0, float y0, float rw, float rh, float rad,
+                           float inset, float thick, uint32_t color) {
+        const uint8_t r = static_cast<uint8_t>(color & 0xFFu);
+        const uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((color >> 16) & 0xFFu);
+        const uint8_t a = static_cast<uint8_t>((color >> 24) & 0xFFu);
+        stroke_round_rect_grad(x0, y0, rw, rh, rad, inset, thick, r, g, b, r, g, b, a);
+    }
+
+    // Horizontal gradient rounded fill (for volume progress bars)
+    void fill_round_rect_hgrad(float x0, float y0, float rw, float rh, float rad,
+                               uint8_t r0, uint8_t g0, uint8_t b0,
+                               uint8_t r1, uint8_t g1, uint8_t b1, uint8_t alpha) {
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)) - 1);
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)) + 1);
+        const int ya = std::max(0, static_cast<int>(std::floor(y0)) - 1);
+        const int yb = std::min(h, static_cast<int>(std::ceil(y0 + rh)) + 1);
+        const float inv_w = 1.0f / std::max(1.0f, rw - 1.0f);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = xa; x < xb; ++x) {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float d = sd_round_box(fx, fy, x0, y0, rw, rh, rad);
+                const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+                const float tx = std::clamp((fx - x0) * inv_w, 0.0f, 1.0f);
+                const uint8_t cr = static_cast<uint8_t>(r0 + (static_cast<float>(r1) - static_cast<float>(r0)) * tx + 0.5f);
+                const uint8_t cg = static_cast<uint8_t>(g0 + (static_cast<float>(g1) - static_cast<float>(g0)) * tx + 0.5f);
+                const uint8_t cb = static_cast<uint8_t>(b0 + (static_cast<float>(b1) - static_cast<float>(b0)) * tx + 0.5f);
+                const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(alpha) + 0.5f);
+                if (eff_a > 0) row[x] = alpha_blend(row[x], cr, cg, cb, eff_a);
+            }
+        }
+    }
+
+    // Clipped header tint strictly inside the rounded panel interior (zero corner bleed!)
+    void fill_clipped_band(float x0, float y0, float rw, float rh, float rad, float clip_inset,
+                           int band_y0, int band_y1, uint32_t color) {
+        const uint8_t r = static_cast<uint8_t>(color & 0xFFu);
+        const uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((color >> 16) & 0xFFu);
+        const uint8_t a = static_cast<uint8_t>((color >> 24) & 0xFFu);
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)));
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)));
+        const int ya = std::max(0, band_y0);
+        const int yb = std::min(h, band_y1);
+        for (int y = ya; y < yb; ++y) {
+            uint32_t* row = px + y * stride_px;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = xa; x < xb; ++x) {
+                const float d = sd_round_box(static_cast<float>(x) + 0.5f, fy, x0, y0, rw, rh, rad) + clip_inset;
+                const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+                const uint8_t eff_a = static_cast<uint8_t>(cov * static_cast<float>(a) + 0.5f);
+                if (eff_a > 0) row[x] = alpha_blend(row[x], r, g, b, eff_a);
+            }
+        }
+    }
+
+    // Crisp anti-aliased Japanese diamond crest (◆) for cursor, title emblem, and dividers
+    void draw_diamond(float cx, float cy, float half_sz, uint32_t fill_col, uint32_t edge_col) {
+        const uint8_t fr = static_cast<uint8_t>(fill_col & 0xFFu);
+        const uint8_t fg = static_cast<uint8_t>((fill_col >> 8) & 0xFFu);
+        const uint8_t fb = static_cast<uint8_t>((fill_col >> 16) & 0xFFu);
+        const uint8_t fa = static_cast<uint8_t>((fill_col >> 24) & 0xFFu);
+        const uint8_t er = static_cast<uint8_t>(edge_col & 0xFFu);
+        const uint8_t eg = static_cast<uint8_t>((edge_col >> 8) & 0xFFu);
+        const uint8_t eb = static_cast<uint8_t>((edge_col >> 16) & 0xFFu);
+        const uint8_t ea = static_cast<uint8_t>((edge_col >> 24) & 0xFFu);
+        const int xa = std::max(0, static_cast<int>(std::floor(cx - half_sz - 2.0f)));
+        const int xb = std::min(w, static_cast<int>(std::ceil(cx + half_sz + 2.0f)));
+        const int ya = std::max(0, static_cast<int>(std::floor(cy - half_sz - 2.0f)));
+        const int yb = std::min(h, static_cast<int>(std::ceil(cy + half_sz + 2.0f)));
+        for (int y = ya; y < yb; ++y) {
+            for (int x = xa; x < xb; ++x) {
+                const float dx = std::fabs((static_cast<float>(x) + 0.5f) - cx);
+                const float dy = std::fabs((static_cast<float>(y) + 0.5f) - cy);
+                const float d = (dx + dy) * 0.70710678f - half_sz * 0.70710678f;
+                const float cov_outer = std::clamp(0.5f - (d - 0.9f), 0.0f, 1.0f);
+                if (cov_outer <= 0.0f) continue;
+                blend_pixel(x, y, er, eg, eb, static_cast<uint8_t>(cov_outer * static_cast<float>(ea) + 0.5f));
+                const float cov_in = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov_in > 0.0f) {
+                    // Subtle warm specular highlight on upper-left facet
+                    const int boost = ((static_cast<float>(x) + 0.5f) < cx && (static_cast<float>(y) + 0.5f) < cy) ? 28 : 0;
+                    blend_pixel(x, y,
+                                static_cast<uint8_t>(std::min(255, int(fr) + boost)),
+                                static_cast<uint8_t>(std::min(255, int(fg) + boost)),
+                                static_cast<uint8_t>(std::min(255, int(fb) + boost)),
+                                static_cast<uint8_t>(cov_in * static_cast<float>(fa) + 0.5f));
+                }
+            }
+        }
+    }
+
+    // Tapering gilded divider rule with optional centered diamond ornament
+    void draw_gold_divider(int x0, int x1, int y, bool with_center_gem = true) {
+        const float mid = 0.5f * static_cast<float>(x0 + x1);
+        const float half = std::max(1.0f, 0.5f * static_cast<float>(x1 - x0));
+        for (int x = x0; x < x1; ++x) {
+            const float t = 1.0f - std::fabs(static_cast<float>(x) - mid) / half;
+            const float fade = std::clamp(t * 2.2f, 0.0f, 1.0f);
+            const uint8_t a_gold = static_cast<uint8_t>(fade * 215.0f + 0.5f);
+            const uint8_t a_dark = static_cast<uint8_t>(fade * 140.0f + 0.5f);
+            blend_pixel(x, y,     232, 192, 102, a_gold);
+            blend_pixel(x, y + 1,  12,  16,  30, a_dark);
+        }
+        if (with_center_gem) {
+            draw_diamond(mid, static_cast<float>(y) + 0.5f, 3.8f,
+                         rgba8(248, 214, 118, 255), rgba8(24, 18, 10, 235));
+        }
+    }
+
+    // Signature Appare-den (天晴传) 4-corner ornate gold metal clasps (四角镏金包角),
+    // mathematically clipped to the exact outer rounded SDF contour (zero misalignment!).
+    void draw_gold_corner_brackets(float x0, float y0, float rw, float rh, float rad,
+                                   float arm_len, float band_w) {
+        const int xa = std::max(0, static_cast<int>(std::floor(x0)) - 1);
+        const int xb = std::min(w, static_cast<int>(std::ceil(x0 + rw)) + 1);
+        const int ya = std::max(0, static_cast<int>(std::floor(y0)) - 1);
+        const int yb = std::min(h, static_cast<int>(std::ceil(y0 + rh)) + 1);
+        const float cx = x0 + rw * 0.5f;
+        const float cy = y0 + rh * 0.5f;
+        for (int y = ya; y < yb; ++y) {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float dy_edge = std::min(fy - y0, (y0 + rh) - fy);
+            if (dy_edge > arm_len + 1.5f) continue;
+            uint32_t* row = px + y * stride_px;
+            for (int x = xa; x < xb; ++x) {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float dx_edge = std::min(fx - x0, (x0 + rw) - fx);
+                if (dx_edge > arm_len + 1.5f) continue;
+
+                // Keep strictly within the L-shaped clasp arms around each corner
+                const float d_box = sd_round_box(fx, fy, x0, y0, rw, rh, rad);
+                if (d_box > 1.0f || d_box < -(band_w + 1.5f)) continue;
+
+                // Corner elbow distance along each axis (with subtle chamfer at arm ends)
+                const float d_arm_end = std::max(dx_edge, dy_edge) - arm_len;
+                const float d_inner   = -(d_box + band_w); // >0 inside panel beyond band
+                const float d_outer   = d_box;             // >0 outside outer box
+                const float d_clasp   = std::max(std::max(d_outer, d_inner), d_arm_end);
+                const float cov = std::clamp(0.5f - d_clasp, 0.0f, 1.0f);
+                if (cov <= 0.0f) continue;
+
+                // Metallic 3D bevel shading: dark outline -> bright gold highlight -> warm bronze shade
+                uint8_t cr = 228, cg = 178, cb = 78;
+                const bool top_left_lit = (fx < cx) || (fy < cy);
+                if (d_box > -1.1f || d_arm_end > -1.0f || d_inner > -1.0f) {
+                    // Crisp dark lacquer/bronze outline around metal clasp
+                    cr = 26; cg = 17; cb = 8;
+                } else if (d_box > -2.3f) {
+                    // Bright metallic gold specular rim
+                    cr = top_left_lit ? 255 : 238;
+                    cg = top_left_lit ? 236 : 204;
+                    cb = top_left_lit ? 168 : 118;
+                } else if (d_box < -(band_w - 1.4f)) {
+                    // Warm antique bronze inner bevel
+                    cr = 158; cg = 110; cb = 36;
+                } else {
+                    // Rich gilded gold body with subtle corner-to-tip sheen
+                    const float t = std::clamp((dx_edge + dy_edge) / (arm_len * 1.4f), 0.0f, 1.0f);
+                    cr = static_cast<uint8_t>(244.0f - 28.0f * t);
+                    cg = static_cast<uint8_t>(200.0f - 36.0f * t);
+                    cb = static_cast<uint8_t>(104.0f - 32.0f * t);
+                }
+                const uint8_t eff_a = static_cast<uint8_t>(cov * 255.0f + 0.5f);
+                if (eff_a > 0) row[x] = alpha_blend(row[x], cr, cg, cb, eff_a);
+            }
+        }
+    }
+
+    // Complete Appare-den Japanese Lacquer + Gold-Bracket Window Frame
+    void draw_japanese_frame(float x0, float y0, float rw, float rh, float rad,
+                             uint8_t bg_alpha, bool brackets, float arm_len = 22.0f, float band_w = 5.5f) {
+        draw_round_shadow(x0 + 2.0f, y0 + 3.0f, rw, rh, rad + 1.0f, 5.0f, 105);
+        // Royal indigo woven-cloth interior (matches ORFD in-game menus)
+        fill_round_rect_grad(x0, y0, rw, rh, rad, 36, 56, 108, 19, 31, 64, bg_alpha, true);
+        // Concentric 3-layer lacquer & gold frame (100% flush with rounded corners!)
+        stroke_round_rect(x0, y0, rw, rh, rad, 0.0f, 1.8f, rgba8(14, 10, 7, 252)); // outer black lacquer
+        stroke_round_rect_grad(x0, y0, rw, rh, rad, 1.6f, 2.0f,
+                               244, 206, 114, 188, 140, 54, 250);                 // antique metallic gold
+        stroke_round_rect(x0, y0, rw, rh, rad, 3.6f, 1.0f, rgba8(12, 17, 32, 220)); // inner dark groove
+        stroke_round_rect(x0, y0, rw, rh, rad, 4.6f, 1.0f, rgba8(116, 148, 206, 115)); // indigo sheen
+        if (brackets) {
+            draw_gold_corner_brackets(x0, y0, rw, rh, rad, arm_len, band_w);
+        }
+    }
+
+    static uint32_t next_utf8(const char*& p) {
+        const uint8_t b0 = static_cast<uint8_t>(*p);
+        if (b0 == 0) return 0;
+        if (b0 < 0x80u) { ++p; return b0; }
+        if ((b0 & 0xE0u) == 0xC0u && p[1]) {
+            uint32_t cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(p[1]) & 0x3Fu);
+            p += 2; return cp;
+        }
+        if ((b0 & 0xF0u) == 0xE0u && p[1] && p[2]) {
+            uint32_t cp = ((b0 & 0x0Fu) << 12) |
+                          ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 6) |
+                          (static_cast<uint8_t>(p[2]) & 0x3Fu);
+            p += 3; return cp;
+        }
+        ++p; return '?';
+    }
+
+    static const orfd::osd_font::OsdGlyph* find_glyph(uint32_t cp, bool big) {
+        const auto* arr = big ? orfd::osd_font::kFont22_GLYPHS : orfd::osd_font::kFont16_GLYPHS;
+        const size_t n = big ? orfd::osd_font::kFont22_COUNT : orfd::osd_font::kFont16_COUNT;
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (arr[mid].codepoint < cp) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n && arr[lo].codepoint == cp) return &arr[lo];
+        return nullptr;
+    }
+
+    static int measure_text(const char* utf8, bool big) {
+        int tw = 0;
+        const char* p = utf8;
+        while (*p) {
+            const uint32_t cp = next_utf8(p);
+            const auto* g = find_glyph(cp, big);
+            tw += g ? static_cast<int>(g->adv) : (big ? 11 : 8);
+        }
+        return tw;
+    }
+
+    void draw_text(int x, int y, const char* utf8, uint32_t color, bool big, bool shadow = true) {
+        if (shadow) {
+            draw_text_raw(x + 1, y + 1, utf8, rgba8(6, 8, 16, 195), big);
+        }
+        draw_text_raw(x, y, utf8, color, big);
+    }
+
+private:
+    void draw_text_raw(int x, int y, const char* utf8, uint32_t color, bool big) {
+        const uint8_t cr = static_cast<uint8_t>(color & 0xFFu);
+        const uint8_t cg = static_cast<uint8_t>((color >> 8) & 0xFFu);
+        const uint8_t cb = static_cast<uint8_t>((color >> 16) & 0xFFu);
+        const uint8_t ca = static_cast<uint8_t>((color >> 24) & 0xFFu);
+        const uint8_t* pix = big ? orfd::osd_font::kFont22_PIXELS : orfd::osd_font::kFont16_PIXELS;
+
+        int cx = x;
+        const char* p = utf8;
+        while (*p) {
+            const uint32_t cp = next_utf8(p);
+            const auto* g = find_glyph(cp, big);
+            if (!g) { cx += big ? 11 : 8; continue; }
+            const int gx0 = cx + g->xoff;
+            const int gy0 = y + g->yoff;
+            const int gw = g->w, gh = g->h;
+            for (int row = 0; row < gh; ++row) {
+                const int dy = gy0 + row;
+                if (dy < 0 || dy >= h) continue;
+                uint32_t* dst = px + dy * stride_px;
+                const uint32_t row_off = static_cast<uint32_t>(row) * static_cast<uint32_t>(gw);
+                for (int col = 0; col < gw; ++col) {
+                    const int dx = gx0 + col;
+                    if (dx < 0 || dx >= w) continue;
+                    const uint32_t idx = row_off + static_cast<uint32_t>(col);
+                    const uint8_t byte = pix[g->offset + (idx >> 1)];
+                    const uint8_t a4 = (idx & 1u) ? (byte & 0x0Fu) : (byte >> 4);
+                    if (a4 == 0) continue;
+                    const uint8_t eff_a = static_cast<uint8_t>(((static_cast<uint32_t>(a4) * 17u) * ca) / 255u);
+                    dst[dx] = alpha_blend(dst[dx], cr, cg, cb, eff_a);
+                }
+            }
+            cx += g->adv;
+        }
+    }
+};
+
+inline const char* aspect_label_zh(int mode) {
+    static const char* kLabels[4] = {"16:10 宽屏", "4:3 复古", "全屏拉伸", "1:1 点对点"};
+    return kLabels[mode & 3];
+}
+inline const char* filter_label_zh(bool linear) {
+    return linear ? "双线性柔和" : "锐利点采样";
+}
+inline const char* walk_speed_label_zh(int mode) {
+    static const char* kLabels[3] = {"原版速度", "2倍速流畅", "极速 60Hz"};
+    return kLabels[mode % 3];
+}
+inline const char* square_mode_label_zh(int mode) {
+    return (mode == 0) ? "对话快进" : "切换倍速";
+}
+inline const char* gold_step_label_zh(int idx) {
+    static const char* kLabels[4] = {"+1000", "+10000", "+100000", "加满 999万"};
+    return kLabels[idx & 3];
+}
+
+// Render the Appare-den Japanese lacquer & gold-bracket Chinese OSD menu into kOsdW x kOsdH buffer
+inline void render_osd_card(uint32_t* buf, int stride_px, const OsdState& s) {
+    Canvas c{buf, kOsdW, kOsdH, stride_px};
+    c.clear(0);
+
+    constexpr float px = 4.0f, py = 3.0f;
+    constexpr float pw = static_cast<float>(kOsdW) - 10.0f;
+    constexpr float ph = static_cast<float>(kOsdH) - 10.0f;
+    constexpr float rad = 11.0f;
+
+    // Main Japanese indigo lacquer & 4-corner gold clasp window
+    c.draw_japanese_frame(px, py, pw, ph, rad, 244, true, 22.0f, 5.5f);
+
+    // Header band clipped strictly inside the rounded inner border (zero corner protrusion!)
+    c.fill_clipped_band(px, py, pw, ph, rad, 4.5f, 4, 57, rgba8(12, 20, 42, 118));
+    c.draw_gold_divider(24, kOsdW - 26, 56, true);
+
+    // Header title with golden diamond emblem
+    c.draw_diamond(28.0f, 31.0f, 5.0f, rgba8(250, 214, 114, 255), rgba8(24, 16, 8, 240));
+    c.draw_text(42, 18, "天晴传 · 系统设置", rgba8(254, 234, 160), true);
+    const char* sub = "PS Vita 原生重编译";
+    c.draw_text(kOsdW - 32 - Canvas::measure_text(sub, false), 23, sub, rgba8(184, 204, 234), false);
+
+    static const char* kRowTitles[kOsdRows] = {
+        "画面比例",
+        "画面滤镜",
+        "移动速度",
+        "L 键冲刺",
+        "方框键功能",
+        "背景音乐音量",
+        "游戏音效音量",
+        "帧率显示 (FPS)",
+        "增加金钱",
+        "退出游戏"
+    };
+
+    const int row_y0 = 64;
+    const int row_h = 34;
+
+    for (int i = 0; i < kOsdRows; ++i) {
+        const int ry = row_y0 + i * row_h;
+        const bool sel = (i == s.cursor);
+
+        if (sel) {
+            if (i == 9) {
+                // Japanese vermilion lacquer selection pill for "退出游戏"
+                c.fill_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
+                                       static_cast<float>(row_h - 3), 7.0f,
+                                       158, 46, 54, 116, 30, 38, 236, false);
+                c.stroke_round_rect(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
+                                    static_cast<float>(row_h - 3), 7.0f, 0.0f, 1.2f, rgba8(248, 152, 140, 230));
+                c.draw_diamond(33.0f, static_cast<float>(ry + 16), 4.6f,
+                               rgba8(255, 198, 152, 255), rgba8(46, 12, 14, 235));
+            } else {
+                // Sky-indigo luminous selection pill (echoes Appare-den in-game battle/title highlight)
+                c.fill_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
+                                       static_cast<float>(row_h - 3), 7.0f,
+                                       74, 124, 198, 46, 86, 152, 232, false);
+                c.stroke_round_rect_grad(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
+                                         static_cast<float>(row_h - 3), 7.0f, 0.0f, 1.2f,
+                                         248, 214, 122, 198, 154, 68, 230);
+                c.draw_diamond(33.0f, static_cast<float>(ry + 16), 4.6f,
+                               rgba8(255, 224, 126, 255), rgba8(26, 18, 8, 235));
+            }
+        } else if ((i & 1) == 1) {
+            c.fill_round_rect(20.0f, static_cast<float>(ry + 1), static_cast<float>(kOsdW - 42),
+                              static_cast<float>(row_h - 3), 6.0f, rgba8(255, 255, 255, 11));
+        }
+
+        const uint32_t label_col = sel ? rgba8(255, 255, 255)
+                                       : ((i == 9) ? rgba8(244, 166, 160) : rgba8(220, 230, 246));
+        const int lx = 46;
+        if (i == 8 && s.in_gameplay) {
+            char gtitle[64];
+            std::snprintf(gtitle, sizeof(gtitle), "增加金钱 (当前: %u)", static_cast<unsigned>(s.current_gold));
+            c.draw_text(lx, ry + 4, gtitle, label_col, true);
+        } else {
+            c.draw_text(lx, ry + 4, kRowTitles[i], label_col, true);
+        }
+
+        // Right-hand value or concentric rounded volume slider
+        const int val_right = kOsdW - 36;
+        if (i == 5 || i == 6) {
+            const int vol = (i == 5) ? s.bgm_vol : s.sfx_vol;
+            const float bar_w = 136.0f, bar_h = 10.0f;
+            const float bx = static_cast<float>(val_right) - bar_w - 56.0f;
+            const float by = static_cast<float>(ry + 11);
+            c.fill_round_rect(bx, by, bar_w, bar_h, 5.0f, rgba8(13, 21, 40, 242));
+            c.stroke_round_rect(bx, by, bar_w, bar_h, 5.0f, 0.0f, 1.0f,
+                                sel ? rgba8(236, 198, 108, 225) : rgba8(102, 134, 188, 200));
+            const float fill_w = (bar_w - 4.0f) * static_cast<float>(vol) / 100.0f;
+            if (fill_w >= 2.0f) {
+                if (sel) {
+                    c.fill_round_rect_hgrad(bx + 2.0f, by + 2.0f, fill_w, bar_h - 4.0f, 3.0f,
+                                            226, 170, 62, 255, 228, 132, 255);
+                } else {
+                    c.fill_round_rect_hgrad(bx + 2.0f, by + 2.0f, fill_w, bar_h - 4.0f, 3.0f,
+                                            72, 152, 224, 140, 214, 255, 255);
+                }
+            }
+            char pct[16];
+            std::snprintf(pct, sizeof(pct), "%3d%%", vol);
+            const uint32_t pcol = sel ? rgba8(255, 244, 184) : rgba8(198, 218, 246);
+            c.draw_text(val_right - Canvas::measure_text(pct, false), ry + 7, pct, pcol, false);
+        } else {
+            const char* val_str = "";
+            uint32_t vcol = sel ? rgba8(255, 242, 162) : rgba8(154, 210, 254);
+            switch (i) {
+                case 0: val_str = aspect_label_zh(s.aspect_mode); break;
+                case 1: val_str = filter_label_zh(s.linear_filter); break;
+                case 2: val_str = walk_speed_label_zh(s.walk_speed); break;
+                case 3:
+                    val_str = s.dash_assist ? "开启" : "关闭";
+                    vcol = s.dash_assist ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
+                    break;
+                case 4: val_str = square_mode_label_zh(s.square_mode); break;
+                case 7:
+                    val_str = s.show_fps ? "开启" : "关闭";
+                    vcol = s.show_fps ? rgba8(138, 242, 168) : rgba8(180, 192, 210);
+                    break;
+                case 8:
+                    if (s.in_gameplay) {
+                        val_str = gold_step_label_zh(s.gold_step_idx);
+                        vcol = sel ? rgba8(255, 236, 128) : rgba8(246, 208, 108);
+                    } else {
+                        val_str = "进游戏后可用";
+                        vcol = rgba8(156, 168, 190);
+                    }
+                    break;
+                case 9:
+                    val_str = "按 × 确认退出";
+                    vcol = sel ? rgba8(255, 230, 224) : rgba8(228, 152, 146);
+                    break;
+            }
+            const int tw = Canvas::measure_text(val_str, true);
+            const bool show_arrows = sel && (i != 9) && !(i == 8 && !s.in_gameplay);
+            if (show_arrows) {
+                const int lw = Canvas::measure_text("← ", false);
+                const int rw = Canvas::measure_text(" →", false);
+                const int vx = val_right - rw - tw;
+                c.draw_text(vx - lw, ry + 7, "← ", rgba8(248, 212, 114), false);
+                c.draw_text(vx, ry + 4, val_str, vcol, true);
+                c.draw_text(vx + tw, ry + 7, " →", rgba8(248, 212, 114), false);
+            } else {
+                c.draw_text(val_right - tw, ry + 4, val_str, vcol, true);
+            }
+        }
+    }
+
+    // Footer control hints bar
+    const int fy = kOsdH - 48;
+    c.draw_gold_divider(24, kOsdW - 26, fy, false);
+    const char* footer = "↑↓ 选择   ←→ 调整   × 确认   ○ / START 返回";
+    const int fw = Canvas::measure_text(footer, false);
+    c.draw_text((kOsdW - 2 - fw) / 2, fy + 11, footer, rgba8(204, 218, 242), false);
+}
+
+// Render matching Appare-den lacquer & gold-bracket cold-boot splash into kSplashW x kSplashH buffer
+inline void render_boot_splash(uint32_t* buf, int stride_px, const char* subtitle) {
+    Canvas c{buf, kSplashW, kSplashH, stride_px};
+    c.clear(0);
+    constexpr float px = 4.0f, py = 3.0f;
+    constexpr float pw = static_cast<float>(kSplashW) - 10.0f;
+    constexpr float ph = static_cast<float>(kSplashH) - 10.0f;
+    c.draw_japanese_frame(px, py, pw, ph, 11.0f, 255, true, 20.0f, 5.2f);
+    const char* title = "天晴传 · 伏龙之章";
+    const int tw = Canvas::measure_text(title, true);
+    const int tx = (kSplashW - tw) / 2;
+    c.draw_diamond(static_cast<float>(tx - 16), 53.0f, 4.4f, rgba8(248, 214, 116), rgba8(24, 16, 8, 235));
+    c.draw_diamond(static_cast<float>(tx + tw + 16), 53.0f, 4.4f, rgba8(248, 214, 116), rgba8(24, 16, 8, 235));
+    c.draw_text(tx, 41, title, rgba8(254, 234, 160), true);
+    c.draw_gold_divider(64, kSplashW - 64, 80, true);
+    c.draw_text((kSplashW - Canvas::measure_text(subtitle, false)) / 2, 98, subtitle, rgba8(216, 228, 246), false);
+}
+
+// Render pixel-aligned Japanese lacquer-gold toast banner into kToastW x kToastH buffer
+// Dynamically hugs message width and right-aligns cleanly for symmetric left/right padding!
+inline void render_toast_pill(uint32_t* buf, int stride_px, const char* msg) {
+    Canvas c{buf, kToastW, kToastH, stride_px};
+    c.clear(0);
+    const int tw = Canvas::measure_text(msg, false);
+    const float pw = std::clamp(static_cast<float>(tw + 48), 160.0f, static_cast<float>(kToastW) - 6.0f);
+    const float ph = static_cast<float>(kToastH) - 6.0f;
+    const float px = static_cast<float>(kToastW) - pw - 4.0f;
+    constexpr float py = 2.0f;
+    c.draw_round_shadow(px + 1.5f, py + 2.0f, pw, ph, 9.0f, 3.0f, 95);
+    c.fill_round_rect_grad(px, py, pw, ph, 8.0f, 34, 54, 104, 18, 30, 62, 240, true);
+    c.stroke_round_rect(px, py, pw, ph, 8.0f, 0.0f, 1.4f, rgba8(14, 10, 7, 248));
+    c.stroke_round_rect_grad(px, py, pw, ph, 8.0f, 1.2f, 1.6f, 244, 206, 114, 188, 140, 54, 245);
+    c.draw_gold_corner_brackets(px, py, pw, ph, 8.0f, 11.0f, 3.6f);
+    c.draw_diamond(px + 16.0f, py + ph * 0.5f, 4.0f,
+                   rgba8(252, 218, 120, 255), rgba8(24, 16, 8, 235));
+    c.draw_text(static_cast<int>(px) + 27, 8, msg, rgba8(250, 244, 226), false);
+}
+
+// Render pixel-aligned Japanese lacquer-gold FPS badge into kFpsW x kFpsH buffer
+inline void render_fps_badge(uint32_t* buf, int stride_px, float fps) {
+    Canvas c{buf, kFpsW, kFpsH, stride_px};
+    c.clear(0);
+    constexpr float px = 2.0f, py = 2.0f;
+    constexpr float pw = static_cast<float>(kFpsW) - 6.0f;
+    constexpr float ph = static_cast<float>(kFpsH) - 6.0f;
+    c.draw_round_shadow(px + 1.0f, py + 1.5f, pw, ph, 7.5f, 2.5f, 90);
+    c.fill_round_rect_grad(px, py, pw, ph, 7.0f, 30, 48, 92, 16, 26, 54, 232, true);
+    c.stroke_round_rect(px, py, pw, ph, 7.0f, 0.0f, 1.3f, rgba8(14, 10, 7, 245));
+    c.stroke_round_rect_grad(px, py, pw, ph, 7.0f, 1.1f, 1.4f, 236, 198, 108, 178, 134, 52, 238);
+    char txt[32];
+    std::snprintf(txt, sizeof(txt), "FPS %4.1f", fps);
+    const int tw = Canvas::measure_text(txt, false);
+    c.draw_text(static_cast<int>(px + (pw - static_cast<float>(tw)) * 0.5f), 4, txt,
+                rgba8(146, 248, 172), false);
+}
+
+// Persistent OSD settings load / atomic save (key=value ASCII config, FAT32-safe rename)
+inline bool load_osd_settings(const char* path, OsdState& osd) {
+    if (!path || !*path) return false;
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char line[128];
+    bool any = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        char key[64]{};
+        int val = 0;
+        if (std::sscanf(line, " %63[^= \t\r\n] = %d", key, &val) != 2) continue;
+        if (std::strcmp(key, "aspect_mode") == 0)        { osd.aspect_mode   = std::clamp(val, 0, 3); any = true; }
+        else if (std::strcmp(key, "linear_filter") == 0) { osd.linear_filter = (val != 0); any = true; }
+        else if (std::strcmp(key, "walk_speed") == 0)    { osd.walk_speed    = std::clamp(val, 0, 2); any = true; }
+        else if (std::strcmp(key, "dash_assist") == 0)   { osd.dash_assist   = (val != 0); any = true; }
+        else if (std::strcmp(key, "square_mode") == 0)   { osd.square_mode   = std::clamp(val, 0, 1); any = true; }
+        else if (std::strcmp(key, "bgm_vol") == 0)       { osd.bgm_vol       = std::clamp(val, 0, 100); any = true; }
+        else if (std::strcmp(key, "sfx_vol") == 0)       { osd.sfx_vol       = std::clamp(val, 0, 100); any = true; }
+        else if (std::strcmp(key, "show_fps") == 0)      { osd.show_fps      = (val != 0); any = true; }
+        else if (std::strcmp(key, "gold_step_idx") == 0) { osd.gold_step_idx = std::clamp(val, 0, 3); any = true; }
+    }
+    std::fclose(f);
+    if (any) osd.dirty = true;
+    return any;
+}
+
+inline bool save_osd_settings(const char* path, const OsdState& osd) {
+    if (!path || !*path) return false;
+    char tmp_path[260];
+    std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    std::FILE* f = std::fopen(tmp_path, "wb");
+    if (!f) return false;
+    const int n = std::fprintf(f,
+        "# ORFD OSD Settings v1\n"
+        "aspect_mode=%d\n"
+        "linear_filter=%d\n"
+        "walk_speed=%d\n"
+        "dash_assist=%d\n"
+        "square_mode=%d\n"
+        "bgm_vol=%d\n"
+        "sfx_vol=%d\n"
+        "show_fps=%d\n"
+        "gold_step_idx=%d\n",
+        osd.aspect_mode & 3,
+        osd.linear_filter ? 1 : 0,
+        std::clamp(osd.walk_speed, 0, 2),
+        osd.dash_assist ? 1 : 0,
+        osd.square_mode & 1,
+        std::clamp(osd.bgm_vol, 0, 100),
+        std::clamp(osd.sfx_vol, 0, 100),
+        osd.show_fps ? 1 : 0,
+        osd.gold_step_idx & 3);
+    const bool ok = (n > 0) && (std::fflush(f) == 0);
+    std::fclose(f);
+    if (!ok) {
+        std::remove(tmp_path);
+        return false;
+    }
+    if (std::rename(tmp_path, path) != 0) {
+        std::remove(path);
+        if (std::rename(tmp_path, path) != 0) {
+            std::remove(tmp_path);
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace orfd::osd
